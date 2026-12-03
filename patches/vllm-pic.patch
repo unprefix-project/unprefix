@@ -541,10 +541,10 @@ index 0000000000..7d7acfc9f4
 +    assert rp.extract_reasoning.called is called
 diff --git a/tests/v1/core/test_gap_policy.py b/tests/v1/core/test_gap_policy.py
 new file mode 100644
-index 0000000000..1d550a5c18
+index 0000000000..05ff2a41b7
 --- /dev/null
 +++ b/tests/v1/core/test_gap_policy.py
-@@ -0,0 +1,664 @@
+@@ -0,0 +1,660 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +
@@ -1067,9 +1067,7 @@ index 0000000000..1d550a5c18
 +            get_blocks=MagicMock(return_value=blocks),
 +            block_pool=pool,
 +            coordinator=SimpleNamespace(
-+                single_type_managers=[
-+                    SimpleNamespace(req_to_blocks={"gap_test": [f"b{i}" for i in range(11)]})
-+                ]
++                get_blocks=lambda rid: ([f"b{i}" for i in range(11)],)
 +            ),
 +        ),
 +    )
@@ -1162,9 +1160,7 @@ index 0000000000..1d550a5c18
 +            get_blocks=MagicMock(return_value=blocks),
 +            block_pool=pool,
 +            coordinator=SimpleNamespace(
-+                single_type_managers=[
-+                    SimpleNamespace(req_to_blocks={"gap_test": [f"b{i}" for i in range(11)]})
-+                ]
++                get_blocks=lambda rid: ([f"b{i}" for i in range(11)],)
 +            ),
 +        ),
 +    )
@@ -1524,10 +1520,10 @@ index 3be24d7fb3..9160720bac 100644
 +    assert span1.pd_block_hashes[0] == head.pd_block_hashes[0]
 +    assert span1.pd_block_hashes[1] != head.pd_block_hashes[1]
 diff --git a/tests/v1/core/test_prefix_caching.py b/tests/v1/core/test_prefix_caching.py
-index b0be55bb49..20ee3553fd 100644
+index b0be55bb49..0a66a1c473 100644
 --- a/tests/v1/core/test_prefix_caching.py
 +++ b/tests/v1/core/test_prefix_caching.py
-@@ -3903,3 +3903,105 @@ def test_pure_swa_retention_dense_default_caches_all(monkeypatch):
+@@ -3903,3 +3903,184 @@ def test_pure_swa_retention_dense_default_caches_all(monkeypatch):
          is not None
      }
      assert cached == set(range(16))
@@ -1633,6 +1629,85 @@ index b0be55bb49..20ee3553fd 100644
 +    pool.get_new_blocks(4)
 +    assert [b.block_hash is not None for b in blocks] == [True] * 4 + [False] * 2
 +    assert pool.get_cached_block(req.block_hashes[0], [0]) == [blocks[0]]
++
++
++@pytest.mark.spans
++def test_span_lookup_hybrid_sliding_window(monkeypatch):
++    """SPANS on a full + sliding-window model: sliding groups look up only blocks a
++    recompute reads, a needed sliding-window miss turns MISS in every group, and the
++    blocks from the floor on stay held while the prompt runs."""
++    import vllm.envs as envs
++    from vllm.v1.core.kv_cache_utils import PrefixHitSource
++
++    monkeypatch.setattr(envs, "VLLM_V1_SPANS_ENABLED", True)
++    monkeypatch.delenv("VLLM_PREFIX_CACHE_RETENTION_INTERVAL", raising=False)
++    bs = 16
++    manager = make_kv_cache_manager(
++        make_kv_cache_config_hybrid_model(bs, 64, sliding_window_blocks=2),
++        max_model_len=8192,
++        hash_block_size=bs,
++    )
++    assert manager.coordinator.supports_dual_cache_hit()
++    D, P, M = PrefixHitSource.PD, PrefixHitSource.PIC, PrefixHitSource.MISS
++
++    def req(rid):
++        # 5 prefix blocks, a 3-block span, then one suffix token
++        sp = SamplingParams(max_tokens=17, extra_args={"span_starts": [5 * bs]})
++        sp.update_from_generation_config({}, eos_token_id=100)
++        return Request(
++            request_id=rid,
++            prompt_token_ids=list(range(8 * bs + 1)),
++            sampling_params=sp,
++            pooling_params=None,
++            block_hasher=get_request_block_hasher(bs, sha256),
++        )
++
++    warm = req("warm")
++    blocks, n = manager.get_computed_blocks(warm)
++    manager.allocate_slots(warm, warm.num_tokens - n, n, blocks)
++    warm_swa = list(manager.coordinator.single_type_managers[1].req_to_blocks["warm"])
++    manager.free(warm)
++
++    # the span is cached only under its plain key, so it hits as PIC
++    r = req("r")
++    blocks, n = manager.get_computed_blocks(r)
++    assert n == 8 * bs and r.prefix_hit_sources == [D] * 5 + [P] * 3
++    full, swa1, swa2 = blocks.blocks
++    assert not any(b.is_null for b in full)
++    # window 32 = 2 blocks: prefix blocks 3 and 4 feed the span's recompute
++    for swa in (swa1, swa2):
++        assert [b.is_null for b in swa] == [True] * 3 + [False] * 5
++    assert r.span_swa_floor == 5 * bs
++    manager.allocate_slots(r, r.num_tokens - n, n, blocks)
++    held = manager.coordinator.single_type_managers[1].req_to_blocks["r"]
++    assert [b.is_null for b in held[:8]] == [True] * 3 + [False] * 5
++    manager.free(r)
++
++    # a needed block the sliding group lost is recomputed in every group
++    manager.block_pool._maybe_evict_cached_block(warm_swa[6])
++    r2 = req("r2")
++    blocks, n = manager.get_computed_blocks(r2)
++    assert r2.prefix_hit_sources == [D] * 5 + [P, M, P]
++    assert all(g[6].is_null for g in blocks.blocks)
++
++
++@pytest.mark.spans
++def test_remove_skipped_blocks_passes_interleaved_nulls():
++    """The sliding-window cursor frees held blocks that sit behind span-lookup nulls."""
++    bs = 16
++    manager = make_kv_cache_manager(
++        make_kv_cache_config_hybrid_model(bs, 32, sliding_window_blocks=1),
++        max_model_len=8192,
++        hash_block_size=bs,
++    )
++    swa = manager.coordinator.single_type_managers[1]
++    null = manager.block_pool.null_block
++    real = manager.block_pool.get_new_blocks(3)
++    swa.req_to_blocks["x"] = [null, real[0], null, real[1], real[2]]
++    free = manager.block_pool.get_num_free_blocks()
++    swa.remove_skipped_blocks("x", 5 * bs)
++    assert swa.req_to_blocks["x"][:4] == [null] * 4
++    assert manager.block_pool.get_num_free_blocks() == free + 2
 diff --git a/tests/v1/determinism/test_router_gemm_batch_invariant.py b/tests/v1/determinism/test_router_gemm_batch_invariant.py
 new file mode 100644
 index 0000000000..25d1538200
@@ -4678,10 +4753,18 @@ index 4202f52708..0968899780 100644
          if prepend:
              self.free_block_queue.prepend_n(freed_blocks)
 diff --git a/vllm/v1/core/kv_cache_coordinator.py b/vllm/v1/core/kv_cache_coordinator.py
-index 376f65f669..63645489c4 100644
+index 376f65f669..784e4be986 100644
 --- a/vllm/v1/core/kv_cache_coordinator.py
 +++ b/vllm/v1/core/kv_cache_coordinator.py
-@@ -12,9 +12,11 @@ from vllm.v1.core.kv_cache_utils import (
+@@ -5,6 +5,7 @@ from collections.abc import Sequence
+ from typing import NamedTuple
+ 
+ from vllm import envs
++from vllm.utils.math_utils import cdiv
+ from vllm.v1.core.block_pool import BlockPool
+ from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
+ from vllm.v1.core.kv_cache_utils import (
+@@ -12,10 +13,13 @@ from vllm.v1.core.kv_cache_utils import (
      BlockHashList,
      BlockHashListWithBlockSize,
      KVCacheBlock,
@@ -4691,16 +4774,26 @@ index 376f65f669..63645489c4 100644
      CrossAttentionManager,
 +    FullAttentionManager,
      SingleTypeKVCacheManager,
++    SlidingWindowManager,
      get_manager_for_kv_cache_spec,
  )
-@@ -486,6 +488,59 @@ class UnitaryKVCacheCoordinator(KVCacheCoordinator):
-         )
-         return hit_blocks, len(hit_blocks[0]) * self.block_size
+ from vllm.v1.kv_cache_interface import (
+@@ -364,6 +368,120 @@ class KVCacheCoordinator(ABC):
+         for manager in self.single_type_managers:
+             manager.new_step_starts()
  
 +    def supports_dual_cache_hit(self) -> bool:
++        """SPANS: the span lookup needs one block size in every group,
++        full-attention and sliding-window groups only (at least one full),
++        no CP and no EAGLE."""
++        ms = self.single_type_managers
 +        return (
-+            isinstance(self.single_type_managers[0], FullAttentionManager)
-+            and self.dcp_world_size * self.pcp_world_size == 1
++            any(isinstance(m, FullAttentionManager) for m in ms)
++            and all(
++                isinstance(m, (FullAttentionManager, SlidingWindowManager)) for m in ms
++            )
++            and len({m.block_size for m in ms}) == 1
++            and all(m.dcp_world_size * m.pcp_world_size == 1 for m in ms)
 +            and not self.eagle_group_ids
 +        )
 +
@@ -4713,48 +4806,110 @@ index 376f65f669..63645489c4 100644
 +        span start is looked up under its position-dependent (pd) key first,
 +        falling back to its plain key (labeled PIC: its KV may not match this
 +        prefix); also returns each block's hit source.
-+        Misses before the last hit become null MISS placeholders."""
-+        bs = self.block_size
++        Misses before the last hit become null MISS placeholders.
++        Sliding-window groups need a block only when it is PIC or a recomputed
++        block (PIC, MISS or the suffix) lies within its window; a needed block
++        they miss turns MISS in every group."""
++        ms = self.single_type_managers
++        full = [i for i, m in enumerate(ms) if isinstance(m, FullAttentionManager)]
++        swa = [i for i, m in enumerate(ms) if isinstance(m, SlidingWindowManager)]
++        null = self.block_pool.null_block
++        bs = ms[0].block_size
 +        assert request.span_starts
 +        first = min(request.span_starts)
-+        computed: list[KVCacheBlock] = []
++        computed: list[list[KVCacheBlock]] = [[] for _ in ms]
 +        sources: list[PrefixHitSource] = []
++        keys: list[BlockHash | None] = []
 +        for i in range(min(max_cache_hit_length // bs, len(request.block_hashes))):
 +            in_span = i * bs >= first
-+            block = None
-+            source = PrefixHitSource.PD
++            key, blocks, source = None, None, PrefixHitSource.PD
 +            if in_span and i < len(request.pd_block_hashes):
-+                block = self.block_pool.get_cached_block(
-+                    request.pd_block_hashes[i], [0]
-+                )
-+            if block is None:
-+                block = self.block_pool.get_cached_block(request.block_hashes[i], [0])
++                key = request.pd_block_hashes[i]
++                blocks = self.block_pool.get_cached_block(key, full)
++            if blocks is None:
++                key = request.block_hashes[i]
++                blocks = self.block_pool.get_cached_block(key, full)
 +                if in_span:
 +                    source = PrefixHitSource.PIC
-+            if block is None:
++            if blocks is None:
 +                # a miss no longer ends the walk: hits behind it are kept
-+                computed.append(self.block_pool.null_block)
-+                sources.append(PrefixHitSource.MISS)
-+                continue
-+            computed.append(block[0])
++                key, blocks, source = None, [null] * len(full), PrefixHitSource.MISS
++            for g, blk in zip(full, blocks):
++                computed[g].append(blk)
++            for g in swa:
++                computed[g].append(null)
 +            sources.append(source)
-+        if request.spanfuse_seed:
-+            # a span whose hits stop inside it (a shared tool-call header) is cold: seed all of it
-+            for s, e in request.pic_token_ranges:
-+                blk = range(s // bs, min(len(sources), (e or request.num_tokens) // bs))
-+                if blk and sources[blk[-1]] == PrefixHitSource.MISS:
-+                    for b in blk:
-+                        computed[b], sources[b] = self.block_pool.null_block, PrefixHitSource.MISS
-+        while sources and sources[-1] == PrefixHitSource.MISS:
-+            computed.pop()
-+            sources.pop()
-+        return (computed,), len(computed) * bs, sources
++            keys.append(key)
++
++        def miss(b: int) -> None:
++            for c in computed:
++                c[b] = null
++            sources[b], keys[b] = PrefixHitSource.MISS, None
++
++        reach = max(
++            (
++                cdiv(m.sliding_window - 1, bs)
++                for m in ms
++                if isinstance(m, SlidingWindowManager)
++            ),
++            default=0,
++        )
++        changed = True
++        while changed:
++            changed = False
++            if request.spanfuse_seed:
++                # a span whose hits stop inside it (a shared header) is cold: seed it
++                for s, e in request.pic_token_ranges:
++                    end = min(len(sources), (e or request.num_tokens) // bs)
++                    if s // bs < end and sources[end - 1] == PrefixHitSource.MISS:
++                        for b in range(s // bs, end):
++                            if sources[b] != PrefixHitSource.MISS:
++                                miss(b)
++            while sources and sources[-1] == PrefixHitSource.MISS:
++                for c in computed:
++                    c.pop()
++                sources.pop()
++                keys.pop()
++            if not swa:
++                break
++            # right to left: the nearest block at or after b + 1 that is recomputed
++            nxt = len(sources)
++            for b in range(len(sources) - 1, -1, -1):
++                src = sources[b]
++                if src != PrefixHitSource.MISS and computed[swa[0]][b].is_null and (
++                    src == PrefixHitSource.PIC or nxt - b <= reach
++                ):
++                    key = keys[b]
++                    assert key is not None
++                    blocks = self.block_pool.get_cached_block(key, swa)
++                    if blocks is None:
++                        miss(b)
++                        changed = True
++                    else:
++                        for g, blk in zip(swa, blocks):
++                            computed[g][b] = blk
++                if sources[b] != PrefixHitSource.PD:
++                    nxt = b
++        if swa:
++            # SPANS: sliding-window blocks from here on stay held while the prompt runs
++            src_nonpd = [b for b, s in enumerate(sources) if s != PrefixHitSource.PD]
++            request.span_swa_floor = src_nonpd[0] * bs if src_nonpd else None
++        return tuple(computed), len(sources) * bs, sources
 +
  
- class SpecGroup(NamedTuple):
-     """KV cache groups that share one spec, batched together for a single
+ class KVCacheCoordinatorNoPrefixCache(KVCacheCoordinator):
+     """
+@@ -546,6 +664,8 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
+         ), "block_size must be divisible by hash_block_size"
+         assert dcp_world_size == 1, "DCP not support hybrid attn now."
+         assert pcp_world_size == 1, "PCP not support hybrid attn now."
++        # SPANS: the span lookup's block size (it requires one size in every group)
++        self.block_size = self.scheduler_block_size
+         self.verify_and_split_kv_cache_groups()
+ 
+     def verify_and_split_kv_cache_groups(self) -> None:
 diff --git a/vllm/v1/core/kv_cache_manager.py b/vllm/v1/core/kv_cache_manager.py
-index b0f6655bf9..acec597a26 100644
+index b0f6655bf9..8fd3ec4f46 100644
 --- a/vllm/v1/core/kv_cache_manager.py
 +++ b/vllm/v1/core/kv_cache_manager.py
 @@ -6,11 +6,12 @@ from collections.abc import Sequence
@@ -4811,8 +4966,8 @@ index b0f6655bf9..acec597a26 100644
 +                    request.block_hashes, max_cache_hit_length
 +                )
 +            )
-+            request.prefix_hit_sources = None
-+            miss_tokens = 0  # hybrid coordinators have no block_size
++            request.prefix_hit_sources = request.span_swa_floor = None
++            miss_tokens = 0
  
          if self.log_stats:
              assert self.prefix_cache_stats is not None
@@ -4841,7 +4996,7 @@ index b0f6655bf9..acec597a26 100644
  
          Blocks layout:
          ```
-@@ -339,12 +366,15 @@ class KVCacheManager:
+@@ -339,12 +366,16 @@ class KVCacheManager:
          """
          # When loading KV data asynchronously, we may have zero new tokens to
          # compute while still allocating slots for externally computed tokens.
@@ -4854,31 +5009,83 @@ index b0f6655bf9..acec597a26 100644
  
 +        # SPANS: PIC-hit and MISS blocks a gap will recompute; reserve+swap them below.
 +        swap_indices = self._span_swap_indices(request, span_gaps)
++        num_swap_blocks = len(swap_indices) * len(self.coordinator.single_type_managers)
 +
          if new_computed_blocks is not None:
              new_computed_block_list = new_computed_blocks.blocks
          else:
-@@ -382,7 +412,9 @@ class KVCacheManager:
+@@ -359,6 +390,16 @@ class KVCacheManager:
+             num_local_computed_tokens + num_external_computed_tokens,
+             self.max_model_len,
+         )
++        # SPANS: span repairs read sliding-window blocks from the floor on
++        floor = request.span_swa_floor
++        if (
++            num_external_computed_tokens
++            or request.num_computed_tokens >= request.num_prompt_tokens
++        ):
++            floor = None
++
++        def skip(n: int) -> int:
++            return n if floor is None else min(n, floor)
+ 
+         watermark_blocks = 0
+         # The watermark is applied to waiting/preempted requests only, and only
+@@ -378,11 +419,13 @@ class KVCacheManager:
+                 num_tokens=full_num_tokens,
+                 new_computed_blocks=new_computed_block_list,
+                 num_encoder_tokens=num_encoder_tokens,
+-                total_computed_tokens=total_computed_tokens,
++                total_computed_tokens=skip(total_computed_tokens),
                  num_tokens_main_model=full_num_tokens,
                  apply_admission_cap=True,
              )
 -            required_blocks = num_blocks_to_allocate + watermark_blocks
 +            required_blocks = (
-+                num_blocks_to_allocate + len(swap_indices) + watermark_blocks
++                num_blocks_to_allocate + num_swap_blocks + watermark_blocks
 +            )
              if required_blocks > self.block_pool.get_num_free_blocks():
                  return None
  
-@@ -414,7 +446,7 @@ class KVCacheManager:
+@@ -398,7 +441,7 @@ class KVCacheManager:
+         # Should call this function before allocating new blocks to reduce
+         # the number of evicted blocks.
+         self.coordinator.remove_skipped_blocks(
+-            request.request_id, total_computed_tokens
++            request.request_id, skip(total_computed_tokens)
+         )
+ 
+         num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
+@@ -406,15 +449,16 @@ class KVCacheManager:
+             num_tokens=num_tokens_need_slot,
+             new_computed_blocks=new_computed_block_list,
+             num_encoder_tokens=num_encoder_tokens,
+-            total_computed_tokens=num_local_computed_tokens
+-            + num_external_computed_tokens,
++            total_computed_tokens=skip(
++                num_local_computed_tokens + num_external_computed_tokens
++            ),
+             num_tokens_main_model=num_tokens_main_model,
+         )
+ 
          # Keep `reserved_blocks` free for other in-flight sequences, and an
          # additional watermark of headroom for waiting/preempted admissions.
          available_blocks = self.block_pool.get_num_free_blocks() - reserved_blocks
 -        required_blocks = num_blocks_to_allocate + watermark_blocks
-+        required_blocks = num_blocks_to_allocate + len(swap_indices) + watermark_blocks
++        required_blocks = num_blocks_to_allocate + num_swap_blocks + watermark_blocks
          if required_blocks > available_blocks:
              # Cannot allocate new blocks
              return None
-@@ -441,7 +473,7 @@ class KVCacheManager:
+@@ -428,7 +472,7 @@ class KVCacheManager:
+             self.coordinator.allocate_new_computed_blocks(
+                 request_id=request.request_id,
+                 new_computed_blocks=new_computed_block_list,
+-                num_local_computed_tokens=num_local_computed_tokens,
++                num_local_computed_tokens=skip(num_local_computed_tokens),
+                 num_external_computed_tokens=num_external_computed_tokens,
+             )
+ 
+@@ -441,7 +485,7 @@ class KVCacheManager:
  
          # P/D: delay caching blocks if we have to recv from
          # remote. Update state for locally cached blocks.
@@ -4887,7 +5094,7 @@ index b0f6655bf9..acec597a26 100644
              return self.create_kv_cache_blocks(new_blocks)
  
          # NOTE(woosuk): We want to commit (cache) up to num_local_computed_tokens
-@@ -453,10 +485,64 @@ class KVCacheManager:
+@@ -453,10 +497,70 @@ class KVCacheManager:
              total_computed_tokens + num_new_tokens,
              request.num_tokens,
          )
@@ -4899,12 +5106,17 @@ index b0f6655bf9..acec597a26 100644
 +        if swap_indices:
 +            # SPANS: fresh pd-keyed blocks for the gap recompute; the shared
 +            # warmed (pic) blocks are left untouched for other prefixes.
-+            manager = self.coordinator.single_type_managers[0]
-+            hold = [] if envs.VLLM_V1_SPANS_SHIFT_DUMP else None
-+            bs = self.coordinator.block_size  # type: ignore[attr-defined]
-+            fresh = manager.swap_blocks_for_gap_recompute(  # type: ignore[attr-defined]
-+                request.request_id, swap_indices, hold
++            hold: list[KVCacheBlock] | None = (
++                [] if envs.VLLM_V1_SPANS_SHIFT_DUMP else None
 +            )
++            bs = self.coordinator.block_size  # type: ignore[attr-defined]
++            fresh_per_group = [
++                m.swap_blocks_for_gap_recompute(
++                    request.request_id, swap_indices, hold if g == 0 else None
++                )
++                for g, m in enumerate(self.coordinator.single_type_managers)
++            ]
++            fresh = fresh_per_group[0]
 +            if hold is not None:
 +                # SPANSHIFT: blind copies stay alive until the next schedule()
 +                self.spanshift_held.extend(hold)
@@ -4932,7 +5144,8 @@ index b0f6655bf9..acec597a26 100644
 +                    else request.block_hashes[i]
 +                    for i in swap_indices
 +                ]
-+                self.block_pool.cache_blocks_under_hashes(fresh, hashes, 0)
++                for g, blocks in enumerate(fresh_per_group):
++                    self.block_pool.cache_blocks_under_hashes(blocks, hashes, g)
  
          return self.create_kv_cache_blocks(new_blocks)
  
@@ -4954,7 +5167,7 @@ index b0f6655bf9..acec597a26 100644
          """Free the blocks allocated for the request.
          We free the blocks in reverse order so that the tail blocks are evicted
 diff --git a/vllm/v1/core/kv_cache_utils.py b/vllm/v1/core/kv_cache_utils.py
-index 72ca6a2fa6..00ed068cc2 100644
+index 72ca6a2fa6..051f88998e 100644
 --- a/vllm/v1/core/kv_cache_utils.py
 +++ b/vllm/v1/core/kv_cache_utils.py
 @@ -2,6 +2,7 @@
@@ -4973,7 +5186,15 @@ index 72ca6a2fa6..00ed068cc2 100644
  from functools import partial
  from typing import Any, NewType, TypeAlias, cast, overload
  
-@@ -92,11 +94,24 @@ logger = init_logger(__name__)
+@@ -20,6 +22,7 @@ from vllm.utils.math_utils import cdiv, round_up
+ from vllm.utils.mem_utils import format_gib
+ from vllm.utils.torch_utils import get_dtype_size
+ from vllm.v1.kv_cache_interface import (
++    AttentionSpec,
+     ChunkedLocalAttentionSpec,
+     FullAttentionSpec,
+     HiddenStateCacheSpec,
+@@ -92,11 +95,24 @@ logger = init_logger(__name__)
  #
  # The function `init_none_hash` initializes this variable globally.
  NONE_HASH: BlockHash
@@ -4999,7 +5220,7 @@ index 72ca6a2fa6..00ed068cc2 100644
  
      hash_seed = os.getenv("PYTHONHASHSEED")
      if hash_seed is None and hash_fn in _CBOR_HASH_FUNCTIONS:
-@@ -111,6 +126,7 @@ def init_none_hash(hash_fn: Callable[[Any], bytes]):
+@@ -111,6 +127,7 @@ def init_none_hash(hash_fn: Callable[[Any], bytes]):
          NONE_HASH = BlockHash(os.urandom(32))
      else:
          NONE_HASH = BlockHash(hash_fn(hash_seed))
@@ -5007,7 +5228,7 @@ index 72ca6a2fa6..00ed068cc2 100644
  
  
  @dataclass(slots=True)
-@@ -560,11 +576,15 @@ def generate_block_hash_extra_keys(
+@@ -560,11 +577,15 @@ def generate_block_hash_extra_keys(
      return tuple(extra_keys), new_start_mm_idx
  
  
@@ -5023,7 +5244,7 @@ index 72ca6a2fa6..00ed068cc2 100644
  ) -> BlockHash:
      """Computes a hash value corresponding to the contents of a block and
      the contents of the preceding block(s). The hash value is used for
-@@ -577,11 +597,12 @@ def hash_block_tokens(
+@@ -577,11 +598,12 @@ def hash_block_tokens(
          curr_block_token_ids: A list of token ids in the current
              block. The current block is assumed to be full.
          extra_keys: Extra keys for the block.
@@ -5037,7 +5258,7 @@ index 72ca6a2fa6..00ed068cc2 100644
          parent_block_hash = NONE_HASH
  
      curr_block_token_ids_tuple = tuple(curr_block_token_ids)
-@@ -590,6 +611,17 @@ def hash_block_tokens(
+@@ -590,6 +612,17 @@ def hash_block_tokens(
      )
  
  
@@ -5055,7 +5276,7 @@ index 72ca6a2fa6..00ed068cc2 100644
  def resolve_kv_cache_block_sizes(
      kv_cache_config: KVCacheConfig,
      vllm_config: VllmConfig,
-@@ -672,6 +704,26 @@ def get_request_block_hasher(
+@@ -672,6 +705,26 @@ def get_request_block_hasher(
              # Early stop when there no new full blocks created.
              return []
  
@@ -5082,7 +5303,7 @@ index 72ca6a2fa6..00ed068cc2 100644
          curr_mm_idx = 0
          if start_token_idx > 0:
              # Set curr_mm_idx = -1 to indicate the last mm input.
-@@ -683,7 +735,25 @@ def get_request_block_hasher(
+@@ -683,7 +736,25 @@ def get_request_block_hasher(
          prev_block_hash_value = (
              request.block_hashes[-1] if request.block_hashes else None
          )
@@ -5108,7 +5329,7 @@ index 72ca6a2fa6..00ed068cc2 100644
          while True:
              end_token_idx = start_token_idx + block_size
              if end_token_idx > num_tokens:
-@@ -694,17 +764,45 @@ def get_request_block_hasher(
+@@ -694,17 +765,45 @@ def get_request_block_hasher(
              extra_keys, curr_mm_idx = generate_block_hash_extra_keys(
                  request, start_token_idx, end_token_idx, curr_mm_idx
              )
@@ -5156,6 +5377,19 @@ index 72ca6a2fa6..00ed068cc2 100644
          return new_block_hashes
  
      return request_block_hasher
+@@ -1059,6 +1158,12 @@ def unify_kv_cache_spec_page_size(
+                     "maximum page size. Cannot unify by adjusting block_size."
+                 )
+             ratio = max_page_size // layer_page_size
++            if envs.VLLM_V1_SPANS_ENABLED and isinstance(layer_spec, AttentionSpec):
++                # SPANS: span blocks cover the same tokens in every group; pad
++                new_kv_cache_spec[layer_name] = replace(
++                    layer_spec, page_size_padded=max_page_size
++                )
++                continue
+             new_block_size = layer_spec.block_size * ratio
+             new_spec = replace(layer_spec, block_size=new_block_size)
+             assert new_spec.page_size_bytes == max_page_size
 diff --git a/vllm/v1/core/sched/async_scheduler.py b/vllm/v1/core/sched/async_scheduler.py
 index d1c652c46e..84672f1fac 100644
 --- a/vllm/v1/core/sched/async_scheduler.py
@@ -5173,10 +5407,10 @@ index d1c652c46e..84672f1fac 100644
  
 diff --git a/vllm/v1/core/sched/gap_policy.py b/vllm/v1/core/sched/gap_policy.py
 new file mode 100644
-index 0000000000..42fc9e42a0
+index 0000000000..dd24aa1ce4
 --- /dev/null
 +++ b/vllm/v1/core/sched/gap_policy.py
-@@ -0,0 +1,1166 @@
+@@ -0,0 +1,1170 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""
@@ -5480,24 +5714,26 @@ index 0000000000..42fc9e42a0
 +        if blocks is None:
 +            request.spanfuse_otf_warmed = False
 +            return None
-+        manager = sched.kv_cache_manager.coordinator.single_type_managers[0]
-+        req_blocks = manager.req_to_blocks[request.request_id]
++        group_blocks = sched.kv_cache_manager.coordinator.get_blocks(request.request_id)
 +        first = min(request.span_starts)
 +        idx = range(num_computed_tokens // bs, end // bs)
-+        sched.kv_cache_manager.block_pool.cache_blocks_under_hashes(
-+            [req_blocks[b] for b in idx],
-+            [
-+                request.pd_block_hashes[b]
-+                if b * bs >= first and not seed
-+                else request.block_hashes[b]
-+                for b in idx
-+            ],
-+            0,
-+        )
++        hashes = [
++            request.pd_block_hashes[b]
++            if b * bs >= first and not seed
++            else request.block_hashes[b]
++            for b in idx
++        ]
++        for g, req_blocks in enumerate(group_blocks):
++            sched.kv_cache_manager.block_pool.cache_blocks_under_hashes(
++                [req_blocks[b] for b in idx], hashes, g
++            )
 +        if seed:
 +            pool = sched.kv_cache_manager.block_pool
 +            pool.pin_blocks(
-+                req_blocks[b] for s, e in spans for b in range(s // bs, e // bs)
++                req_blocks[b]
++                for req_blocks in group_blocks
++                for s, e in spans
++                for b in range(s // bs, e // bs)
 +            )
 +        if seed and prefix_exact:
 +            # a block hash shared by two spans here resolves to the first one's copy
@@ -5551,13 +5787,15 @@ index 0000000000..42fc9e42a0
 +    if blocks is None:
 +        request.spanfuse_otf_warmed = False
 +        return None
-+    manager = sched.kv_cache_manager.coordinator.single_type_managers[0]
-+    req_blocks = manager.req_to_blocks[request.request_id]
 +    idx = [b for s, e in spans for b in range(s // bs, e // bs)]
-+    sched.kv_cache_manager.block_pool.cache_blocks_under_hashes(
-+        [req_blocks[b] for b in idx], [request.block_hashes[b] for b in idx], 0
-+    )
-+    sched.kv_cache_manager.block_pool.pin_blocks(req_blocks[b] for b in idx)
++    pool = sched.kv_cache_manager.block_pool
++    for g, req_blocks in enumerate(
++        sched.kv_cache_manager.coordinator.get_blocks(request.request_id)
++    ):
++        pool.cache_blocks_under_hashes(
++            [req_blocks[b] for b in idx], [request.block_hashes[b] for b in idx], g
++        )
++        pool.pin_blocks(req_blocks[b] for b in idx)
 +    logger.info(
 +        "SpanFuse: %d cold spans (%d tokens) warmed on the fly in %s%s",
 +        len(spans),
@@ -6748,12 +6986,21 @@ index 4d94d14905..0461857a62 100644
              for request in requests:
                  outputs[request.client_index].append(
 diff --git a/vllm/v1/core/single_type_kv_cache_manager.py b/vllm/v1/core/single_type_kv_cache_manager.py
-index ad47e321e1..69ea07d54f 100644
+index ad47e321e1..081ee2d804 100644
 --- a/vllm/v1/core/single_type_kv_cache_manager.py
 +++ b/vllm/v1/core/single_type_kv_cache_manager.py
-@@ -597,6 +597,26 @@ class FullAttentionManager(SingleTypeKVCacheManager):
-                 computed.pop()
-         return computed_blocks
+@@ -84,6 +84,8 @@ class SingleTypeKVCacheManager(ABC):
+         # This is only used to track the RUNNING requests, we do not track the
+         # data for preempted ones.
+         self.num_cached_block: dict[str, int] = {}
++        # {req_id: blocks below this index are all null} (remove_skipped_blocks)
++        self.num_nulled_blocks: dict[str, int] = {}
+ 
+         self.kv_cache_group_id = kv_cache_group_id
+         self._null_block = block_pool.null_block
+@@ -307,6 +309,26 @@ class SingleTypeKVCacheManager(ABC):
+                 self.new_block_ids.extend(b.block_id for b in new_blocks)
+             return new_blocks
  
 +    def swap_blocks_for_gap_recompute(
 +        self,
@@ -6775,9 +7022,51 @@ index ad47e321e1..69ea07d54f 100644
 +            self.new_block_ids.append(fresh.block_id)
 +        return fresh_blocks
 +
-     def get_num_common_prefix_blocks(self, running_request_id: str) -> int:
-         blocks = self.req_to_blocks[running_request_id]
-         num_common_blocks = 0
+     def take_new_block_ids(self) -> list[int]:
+         """Drain and return block IDs allocated since the last call."""
+         ids = self.new_block_ids
+@@ -394,6 +416,7 @@ class SingleTypeKVCacheManager(ABC):
+         # Default to [] in case a request is freed (aborted) before alloc.
+         req_blocks = self.req_to_blocks.pop(request_id, [])
+         self.num_cached_block.pop(request_id, None)
++        self.num_nulled_blocks.pop(request_id, None)
+         return req_blocks
+ 
+     def free(self, request_id: str) -> None:
+@@ -512,12 +535,12 @@ class SingleTypeKVCacheManager(ABC):
+         removed_uncached_blocks: list[KVCacheBlock] = []
+         # Because the block starts from index 0, the num_skipped_block-th block
+         # corresponds to index num_skipped_blocks - 1.
+-        for i in range(num_skipped_blocks - 1, -1, -1):
++        lo = self.num_nulled_blocks.get(request_id, 0)
++        for i in range(num_skipped_blocks - 1, lo - 1, -1):
+             if blocks[i] == self._null_block:
+-                # If the block is already a null block, the blocks before it
+-                # should also have been set to null blocks by the previous calls
+-                # to this function.
+-                break
++                # SPANS: a span lookup leaves nulls between held blocks, so a null
++                # does not end the run; the cursor keeps the scan amortized O(1)
++                continue
+             if blocks[i].block_hash is None:
+                 removed_uncached_blocks.append(blocks[i])
+             else:
+@@ -526,6 +549,7 @@ class SingleTypeKVCacheManager(ABC):
+         # `prepend=True` makes uncached scratch blocks the next allocation
+         # candidates, while cached blocks stay behind them as best-effort
+         # prefix-cache entries.
++        self.num_nulled_blocks[request_id] = max(lo, num_skipped_blocks)
+         self.block_pool.free_blocks(removed_cached_blocks)
+         self.block_pool.free_blocks(removed_uncached_blocks, prepend=True)
+ 
+@@ -792,6 +816,7 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
+             self.block_pool.free_blocks(cached_blocks)
+             self.block_pool.free_blocks(uncached_blocks, prepend=True)
+         self.num_cached_block.pop(request_id, None)
++        self.num_nulled_blocks.pop(request_id, None)
+ 
+     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
+         """
 diff --git a/vllm/v1/outputs.py b/vllm/v1/outputs.py
 index 9f13ad939f..9c6ed1393b 100644
 --- a/vllm/v1/outputs.py
@@ -6793,7 +7082,7 @@ index 9f13ad939f..9c6ed1393b 100644
      def with_kv_conn_output_only(
          kv_connector_output: KVConnectorOutput | None,
 diff --git a/vllm/v1/request.py b/vllm/v1/request.py
-index 0e8d4ee006..bd5a3634df 100644
+index 0e8d4ee006..8959b82cf5 100644
 --- a/vllm/v1/request.py
 +++ b/vllm/v1/request.py
 @@ -10,6 +10,8 @@ from typing import TYPE_CHECKING, Any
@@ -6830,7 +7119,7 @@ index 0e8d4ee006..bd5a3634df 100644
  
  
  @dataclass
-@@ -101,6 +119,35 @@ class Request:
+@@ -101,6 +119,37 @@ class Request:
          # P/D: Connector-specific KV transfer parameters.
          self.kv_transfer_params: dict[str, Any] | None = None
  
@@ -6845,6 +7134,8 @@ index 0e8d4ee006..bd5a3634df 100644
 +        # ranges where the dual pd/pic lookup applies, and the per-block hit
 +        # sources of the latest dual lookup.
 +        self.pd_block_hashes: list[BlockHash] = []
++        # SPANS: sliding-window groups hold blocks from this token on (prompt only)
++        self.span_swa_floor: int | None = None
 +        self.pic_token_ranges: list[tuple[int, int | None]] = []
 +        self.prefix_hit_sources: list[PrefixHitSource] | None = None
 +        self.pending_span_gaps: list[tuple[int, int]] = []
@@ -6866,7 +7157,7 @@ index 0e8d4ee006..bd5a3634df 100644
          if pooling_params is not None:
              # Pooling models.
              self.max_tokens = 1
-@@ -115,9 +162,39 @@ class Request:
+@@ -115,9 +164,39 @@ class Request:
                  self.kv_transfer_params = sampling_params.extra_args.get(
                      "kv_transfer_params"
                  )
@@ -6906,7 +7197,7 @@ index 0e8d4ee006..bd5a3634df 100644
          self.prompt_token_ids = prompt_token_ids
          self.prompt_embeds = prompt_embeds
          # Per-position mask used in mixed-mode (chat completion with
-@@ -151,6 +228,10 @@ class Request:
+@@ -151,6 +230,10 @@ class Request:
  
          self.spec_token_ids: list[int] = []
          self.num_computed_tokens = 0
@@ -6917,7 +7208,7 @@ index 0e8d4ee006..bd5a3634df 100644
          self.cache_salt: str | None = cache_salt
  
          # Multi-modal related
-@@ -239,6 +320,11 @@ class Request:
+@@ -239,6 +322,11 @@ class Request:
          if self._block_hasher is not None:
              self.block_hashes.extend(self._block_hasher(self))
  
@@ -6989,7 +7280,7 @@ index 89d69c0bde..ba212a025a 100644
      prev_num_draft_len: int = 0
  
 diff --git a/vllm/v1/worker/gpu_model_runner.py b/vllm/v1/worker/gpu_model_runner.py
-index b958ef79d0..3081099057 100644
+index b958ef79d0..9b591cf9e5 100644
 --- a/vllm/v1/worker/gpu_model_runner.py
 +++ b/vllm/v1/worker/gpu_model_runner.py
 @@ -1,9 +1,13 @@
@@ -7534,12 +7825,16 @@ index b958ef79d0..3081099057 100644
  
          # Copy the tensors to the GPU.
          self._prepare_input_ids(
-@@ -2268,6 +2705,35 @@ class GPUModelRunner(
+@@ -2268,6 +2705,39 @@ class GPUModelRunner(
          block_table_gid_0 = _get_block_table(0)
          slot_mapping_gid_0 = slot_mappings[0]
  
 +        if self.qcfuse_capturer is not None:
-+            self.qcfuse_capturer.begin_step(block_table_gid_0, self._qcfuse_descs)
++            # SPANS: capture reads full-attention layers; sliding groups may come first
++            gid = self._get_attention_kv_cache_gid()
++            self.qcfuse_capturer.begin_step(
++                _get_block_table(gid) if gid else block_table_gid_0, self._qcfuse_descs
++            )
 +
 +        if not hasattr(self, "rotate"):
 +            # layers list, for both standard and Llama4-style model structures
@@ -7570,7 +7865,7 @@ index b958ef79d0..3081099057 100644
          if self.routed_experts_initialized:
              # Copy this step's attention slot_mapping into our private
              # device buffer. The shared ``slot_mappings[attn_gid]`` is
-@@ -2341,9 +2807,14 @@ class GPUModelRunner(
+@@ -2341,9 +2811,14 @@ class GPUModelRunner(
              block_table_tensor=block_table_gid_0,
              slot_mapping=slot_mapping_gid_0,
              causal=True,
@@ -7585,7 +7880,7 @@ index b958ef79d0..3081099057 100644
          )
  
          if self.dcp_world_size > 1:
-@@ -3754,6 +4225,226 @@ class GPUModelRunner(
+@@ -3754,6 +4229,226 @@ class GPUModelRunner(
          finally:
              self.prepare_inputs_event.record()
  
@@ -7812,7 +8107,7 @@ index b958ef79d0..3081099057 100644
      def _model_forward(
          self,
          input_ids: torch.Tensor | None = None,
-@@ -3829,6 +4520,18 @@ class GPUModelRunner(
+@@ -3829,6 +4524,18 @@ class GPUModelRunner(
          torch.Tensor | None,
          CUDAGraphStat | None,
      ]:
@@ -7831,7 +8126,7 @@ index b958ef79d0..3081099057 100644
          uniform_decode = self._is_uniform_decode(
              max_num_scheduled_tokens=max_num_scheduled_tokens,
              uniform_decode_query_len=self.uniform_decode_query_len,
-@@ -4325,6 +5028,14 @@ class GPUModelRunner(
+@@ -4325,6 +5032,14 @@ class GPUModelRunner(
                  **model_kwargs,
              )
  
@@ -7846,7 +8141,7 @@ index b958ef79d0..3081099057 100644
          with record_function_or_nullcontext("gpu_model_runner: postprocess"):
              if self.use_aux_hidden_state_outputs:
                  # True when EAGLE 3 is used.
-@@ -4383,6 +5094,9 @@ class GPUModelRunner(
+@@ -4383,6 +5098,9 @@ class GPUModelRunner(
                  assert broadcasted is not None
                  logits = broadcasted["logits"]
  
@@ -7856,7 +8151,7 @@ index b958ef79d0..3081099057 100644
          self.execute_model_state = ExecuteModelState(
              scheduler_output,
              logits,
-@@ -4606,6 +5320,17 @@ class GPUModelRunner(
+@@ -4606,6 +5324,17 @@ class GPUModelRunner(
          kv_connector_output = self.kv_connector_output
          self.kv_connector_output = None
  
@@ -7874,7 +8169,7 @@ index b958ef79d0..3081099057 100644
          with record_function_or_nullcontext("gpu_model_runner: ModelRunnerOutput"):
              output = ModelRunnerOutput(
                  req_ids=req_ids_output_copy,
-@@ -4620,8 +5345,18 @@ class GPUModelRunner(
+@@ -4620,8 +5349,18 @@ class GPUModelRunner(
                  num_nans_in_logits=num_nans_in_logits,
                  cudagraph_stats=cudagraph_stats,
                  routed_experts=None,
@@ -7893,7 +8188,7 @@ index b958ef79d0..3081099057 100644
          if not self.use_async_scheduling:
              if self.routed_experts_initialized:
                  # Sync path: D2H was issued in ``_bookkeeping_sync`` and
-@@ -6582,6 +7317,12 @@ class GPUModelRunner(
+@@ -6582,6 +7321,12 @@ class GPUModelRunner(
  
      @instrument(span_name="Capture model")
      def capture_model(self) -> int:
