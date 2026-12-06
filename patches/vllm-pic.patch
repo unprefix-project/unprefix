@@ -2879,10 +2879,10 @@ index 0000000000..318cd4e67f
 +        cleanup(llm)
 diff --git a/tests/v1/worker/test_span_lb_pairing.py b/tests/v1/worker/test_span_lb_pairing.py
 new file mode 100644
-index 0000000000..6d484d505a
+index 0000000000..d0559c31fd
 --- /dev/null
 +++ b/tests/v1/worker/test_span_lb_pairing.py
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,85 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""SPANS: cross_span_starts/span_starts pairing (pure, no engine).
@@ -2953,6 +2953,21 @@ index 0000000000..6d484d505a
 +    # VLLM_V1_SPANS_LB_NOCLIP knock-in: same regions as before the clip
 +    regions = compute_span_lb_regions([B, 4 * B, 8 * B], [6 * B, 10 * B], 5 * B, False)
 +    assert regions == [(B, 4 * B, B), (4 * B, 6 * B, 4 * B), (8 * B, 5 * B, 8 * B)]
++
++
++def test_cold_parent_prefill_reads_full_context():
++    # a cold span the parent encodes itself (no warm-up ran) must see the context
++    from types import SimpleNamespace as NS
++
++    from vllm.v1.worker.gpu_model_runner import SPANS_FULLQ, _span_full
++
++    base = dict(is_gap_recompute=False, is_spanfuse_probe=False, spans_virtual=False)
++    assert _span_full(NS(**base)) == SPANS_FULLQ
++    gap = NS(**{**base, "is_gap_recompute": True, "spans_virtual": True})
++    assert _span_full(gap) == SPANS_FULLQ
++    assert _span_full(NS(**{**base, "spans_virtual": True})) == 0
++    probe = NS(**{**base, "is_spanfuse_probe": True, "spans_virtual": True})
++    assert _span_full(probe) == 0
 diff --git a/vllm/config/scheduler.py b/vllm/config/scheduler.py
 index 95f3ed48d4..47deb1ee78 100644
 --- a/vllm/config/scheduler.py
@@ -7262,15 +7277,16 @@ index 43007d9ccd..9895534141 100644
      finished_req_ids: set[str]
 +    virtual_gap_req_ids: set[str] | None
 diff --git a/vllm/v1/worker/gpu_input_batch.py b/vllm/v1/worker/gpu_input_batch.py
-index 89d69c0bde..ba212a025a 100644
+index 89d69c0bde..448c6befe4 100644
 --- a/vllm/v1/worker/gpu_input_batch.py
 +++ b/vllm/v1/worker/gpu_input_batch.py
-@@ -56,6 +56,13 @@ class CachedRequestState:
+@@ -56,6 +56,14 @@ class CachedRequestState:
      # prompt_embeds content parts). See `Request.prompt_is_token_ids`.
      prompt_is_token_ids: list[bool] | None = None
  
 +    is_gap_recompute: bool = False  # SPANS: skip span-local attention for Legolink
 +    is_spanfuse_probe: bool = False
++    spans_virtual: bool = False  # SPANS: has a parent request
 +    spanfuse_span_blocks: list[int] | None = None
 +    spanfuse_window: int = 0  # leading probe rows that are already cached
 +    spanfuse_query_rows: int = 0
@@ -7280,7 +7296,7 @@ index 89d69c0bde..ba212a025a 100644
      prev_num_draft_len: int = 0
  
 diff --git a/vllm/v1/worker/gpu_model_runner.py b/vllm/v1/worker/gpu_model_runner.py
-index b958ef79d0..9b591cf9e5 100644
+index b958ef79d0..477635be4a 100644
 --- a/vllm/v1/worker/gpu_model_runner.py
 +++ b/vllm/v1/worker/gpu_model_runner.py
 @@ -1,9 +1,13 @@
@@ -7362,7 +7378,7 @@ index b958ef79d0..9b591cf9e5 100644
  # Wrapper for ModelRunnerOutput to support overlapped execution.
  class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
      def __init__(
-@@ -415,6 +445,80 @@ class ExecuteModelState(NamedTuple):
+@@ -415,6 +445,86 @@ class ExecuteModelState(NamedTuple):
      slot_mappings: dict[str, torch.Tensor] | list[dict[str, torch.Tensor]] | None
  
  
@@ -7406,6 +7422,12 @@ index b958ef79d0..9b591cf9e5 100644
 +    return "other"
 +
 +
++def _span_full(req) -> int:
++    """SPANS: own prefill reads full context; virtual warm-ups and probes stay local."""
++    in_ctx = req.is_gap_recompute or not (req.is_spanfuse_probe or req.spans_virtual)
++    return SPANS_FULLQ if in_ctx else 0
++
++
 +def _span_lb_geom(req) -> tuple | None:
 +    """SPANS: (sorted starts, unclipped ends, gap flag, first raw-K start) or None."""
 +    sp = req.sampling_params
@@ -7422,7 +7444,7 @@ index b958ef79d0..9b591cf9e5 100644
 +        nxt = starts[j + 1] if j + 1 < len(starts) else inf
 +        ends.append(min(nxt, crosses[k] if k < len(crosses) else inf))
 +    raw = next((s for s, e in zip(starts, ends) if 0 < s < e), inf)
-+    return starts, ends, SPANS_FULLQ if req.is_gap_recompute else 0, raw
++    return starts, ends, _span_full(req), raw
 +
 +
 +def _paint_span_lb(geom, a: int, b: int, out: np.ndarray, off: int) -> bool:
@@ -7443,7 +7465,7 @@ index b958ef79d0..9b591cf9e5 100644
  class GPUModelRunner(
      LoRAModelRunnerMixin, KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin
  ):
-@@ -534,6 +638,32 @@ class GPUModelRunner(
+@@ -534,6 +644,32 @@ class GPUModelRunner(
          self.encoder_cache: dict[str, torch.Tensor] = {}
          self.late_interaction_runner = LateInteractionRunner()
  
@@ -7476,7 +7498,7 @@ index b958ef79d0..9b591cf9e5 100644
          # Encoder CUDA graph manager (initialized after model load if enabled)
          self.encoder_cudagraph_manager: EncoderCudaGraphManager | None = None
  
-@@ -721,6 +851,53 @@ class GPUModelRunner(
+@@ -721,6 +857,53 @@ class GPUModelRunner(
          self.positions = torch.zeros(
              self.max_num_tokens, dtype=torch.int64, device=self.device
          )
@@ -7530,7 +7552,7 @@ index b958ef79d0..9b591cf9e5 100644
          self.query_start_loc = self._make_buffer(
              self.max_num_reqs + 1, dtype=torch.int32
          )
-@@ -1234,6 +1411,14 @@ class GPUModelRunner(
+@@ -1234,6 +1417,15 @@ class GPUModelRunner(
                  num_computed_tokens=new_req_data.num_computed_tokens,
                  output_token_ids=[],
                  lora_request=new_req_data.lora_request,
@@ -7542,10 +7564,11 @@ index b958ef79d0..9b591cf9e5 100644
 +                spanfuse_window=getattr(new_req_data, "spanfuse_window", 0),
 +                spanfuse_query_rows=getattr(new_req_data, "spanfuse_query_rows", 0),
 +                spanfuse_probe_lb=getattr(new_req_data, "spanfuse_probe_lb", -1),
++                spans_virtual=getattr(new_req_data, "parent_req_id", None) is not None,
              )
              self.requests[req_id] = req_state
              self.late_interaction_runner.register_request(req_id, pooling_params)
-@@ -1886,6 +2071,102 @@ class GPUModelRunner(
+@@ -1886,6 +2078,102 @@ class GPUModelRunner(
  
          return encoder_seq_lens, encoder_seq_lens_cpu
  
@@ -7648,7 +7671,7 @@ index b958ef79d0..9b591cf9e5 100644
      def _prepare_inputs(
          self,
          scheduler_output: "SchedulerOutput",
-@@ -1923,6 +2204,131 @@ class GPUModelRunner(
+@@ -1923,6 +2211,131 @@ class GPUModelRunner(
              + self.query_pos.np[: cu_num_tokens[-1]]
          )
  
@@ -7676,7 +7699,7 @@ index b958ef79d0..9b591cf9e5 100644
 +                    continue
 +                req_start, req_len = int(req_kv_starts[i]), int(seq_lens_arr[i])
 +                # a gap recompute keeps span-local K but reads full context
-+                full = SPANS_FULLQ if req.is_gap_recompute else 0
++                full = _span_full(req)
 +                for arr, clip in ((attn_lb, not noclip), (alt_lb, noclip)):
 +                    if arr is None:
 +                        continue
@@ -7780,7 +7803,7 @@ index b958ef79d0..9b591cf9e5 100644
          # Calculate M-RoPE positions.
          # Only relevant for models using M-RoPE (e.g, Qwen2-VL)
          if self.uses_mrope:
-@@ -1998,6 +2404,15 @@ class GPUModelRunner(
+@@ -1998,6 +2411,15 @@ class GPUModelRunner(
  
                  output_idx += num_sched
  
@@ -7796,7 +7819,7 @@ index b958ef79d0..9b591cf9e5 100644
          # Prepare the attention metadata.
          self.query_start_loc.np[0] = 0
          self.query_start_loc.np[1 : num_reqs + 1] = cu_num_tokens
-@@ -2120,6 +2535,28 @@ class GPUModelRunner(
+@@ -2120,6 +2542,28 @@ class GPUModelRunner(
              self.query_start_loc.gpu[: num_reqs + 1],
              self.positions[:total_num_scheduled_tokens],
          )
@@ -7825,7 +7848,7 @@ index b958ef79d0..9b591cf9e5 100644
  
          # Copy the tensors to the GPU.
          self._prepare_input_ids(
-@@ -2268,6 +2705,39 @@ class GPUModelRunner(
+@@ -2268,6 +2712,39 @@ class GPUModelRunner(
          block_table_gid_0 = _get_block_table(0)
          slot_mapping_gid_0 = slot_mappings[0]
  
@@ -7865,7 +7888,7 @@ index b958ef79d0..9b591cf9e5 100644
          if self.routed_experts_initialized:
              # Copy this step's attention slot_mapping into our private
              # device buffer. The shared ``slot_mappings[attn_gid]`` is
-@@ -2341,9 +2811,14 @@ class GPUModelRunner(
+@@ -2341,9 +2818,14 @@ class GPUModelRunner(
              block_table_tensor=block_table_gid_0,
              slot_mapping=slot_mapping_gid_0,
              causal=True,
@@ -7880,7 +7903,7 @@ index b958ef79d0..9b591cf9e5 100644
          )
  
          if self.dcp_world_size > 1:
-@@ -3754,6 +4229,226 @@ class GPUModelRunner(
+@@ -3754,6 +4236,226 @@ class GPUModelRunner(
          finally:
              self.prepare_inputs_event.record()
  
@@ -8107,7 +8130,7 @@ index b958ef79d0..9b591cf9e5 100644
      def _model_forward(
          self,
          input_ids: torch.Tensor | None = None,
-@@ -3829,6 +4524,18 @@ class GPUModelRunner(
+@@ -3829,6 +4531,18 @@ class GPUModelRunner(
          torch.Tensor | None,
          CUDAGraphStat | None,
      ]:
@@ -8126,7 +8149,7 @@ index b958ef79d0..9b591cf9e5 100644
          uniform_decode = self._is_uniform_decode(
              max_num_scheduled_tokens=max_num_scheduled_tokens,
              uniform_decode_query_len=self.uniform_decode_query_len,
-@@ -4325,6 +5032,14 @@ class GPUModelRunner(
+@@ -4325,6 +5039,14 @@ class GPUModelRunner(
                  **model_kwargs,
              )
  
@@ -8141,7 +8164,7 @@ index b958ef79d0..9b591cf9e5 100644
          with record_function_or_nullcontext("gpu_model_runner: postprocess"):
              if self.use_aux_hidden_state_outputs:
                  # True when EAGLE 3 is used.
-@@ -4383,6 +5098,9 @@ class GPUModelRunner(
+@@ -4383,6 +5105,9 @@ class GPUModelRunner(
                  assert broadcasted is not None
                  logits = broadcasted["logits"]
  
@@ -8151,7 +8174,7 @@ index b958ef79d0..9b591cf9e5 100644
          self.execute_model_state = ExecuteModelState(
              scheduler_output,
              logits,
-@@ -4606,6 +5324,17 @@ class GPUModelRunner(
+@@ -4606,6 +5331,17 @@ class GPUModelRunner(
          kv_connector_output = self.kv_connector_output
          self.kv_connector_output = None
  
@@ -8169,7 +8192,7 @@ index b958ef79d0..9b591cf9e5 100644
          with record_function_or_nullcontext("gpu_model_runner: ModelRunnerOutput"):
              output = ModelRunnerOutput(
                  req_ids=req_ids_output_copy,
-@@ -4620,8 +5349,18 @@ class GPUModelRunner(
+@@ -4620,8 +5356,18 @@ class GPUModelRunner(
                  num_nans_in_logits=num_nans_in_logits,
                  cudagraph_stats=cudagraph_stats,
                  routed_experts=None,
@@ -8188,7 +8211,7 @@ index b958ef79d0..9b591cf9e5 100644
          if not self.use_async_scheduling:
              if self.routed_experts_initialized:
                  # Sync path: D2H was issued in ``_bookkeeping_sync`` and
-@@ -6582,6 +7321,12 @@ class GPUModelRunner(
+@@ -6582,6 +7328,12 @@ class GPUModelRunner(
  
      @instrument(span_name="Capture model")
      def capture_model(self) -> int:
