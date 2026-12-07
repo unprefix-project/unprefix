@@ -42,7 +42,7 @@ so they cannot be shipped as a vLLM plugin.
 | | |
 |---|---|
 | Upstream vLLM | [`a7fdfeef72323eb3db6f0620e4ea200290d0ca5a`](https://github.com/vllm-project/vllm/commit/a7fdfeef72323eb3db6f0620e4ea200290d0ca5a) (between v0.23.0 and v0.24.0rc1) |
-| Patch source | development fork, branch `feature/spans-pin-span-blocks` at `3d0e65fee5` |
+| Patch source | development fork, branch `feature/spans-hybrid-kv` at `f8ad566550` |
 
 The patch only applies to that commit. Other vLLM versions are untested.
 
@@ -107,6 +107,13 @@ slice of a tracked repo file, so set `VLLM_V1_SPANS_PIN_FRACTION=0.5` to keep
 shared span blocks out of the eviction queue until they fill that share of the
 KV pool (default `0`, off). Pins are not released; past the cap span blocks are
 evictable again.
+
+Models that mix full and sliding-window attention (for example Gemma 4) run with
+vLLM's hybrid KV cache manager on, so `--disable-hybrid-kv-cache-manager` is not
+needed. With spans on, every group keeps block size 16, and smaller pages are padded
+to the largest page size, so full-attention pages may use up to twice their real
+size. Sliding-window layers keep only the blocks inside the window of a block that
+is recomputed.
 
 All knobs are `VLLM_V1_SPANS_*` environment variables, documented in
 `build/vllm/vllm/envs.py`. The PIC tests run with
