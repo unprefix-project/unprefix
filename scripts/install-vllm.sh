@@ -28,4 +28,3 @@ cd "$DEST"
 # latest nightly, whose libraries do not match this source.
 VLLM_PRECOMPILED_WHEEL_COMMIT="$VLLM_SHA" VLLM_USE_PRECOMPILED=1 \
   uv pip install -e . --torch-backend=auto
-uv pip install -e "$ROOT"

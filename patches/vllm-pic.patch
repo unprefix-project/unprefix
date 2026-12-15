@@ -427,6 +427,107 @@ index 0000000000..af89f4c791
 +set -euo pipefail
 +cd "$(dirname "$0")/.."
 +exec pytest -m spans "$@"
+diff --git a/tests/entrypoints/openai/chat_completion/test_spans.py b/tests/entrypoints/openai/chat_completion/test_spans.py
+new file mode 100644
+index 0000000000..f5a68ecf5f
+--- /dev/null
++++ b/tests/entrypoints/openai/chat_completion/test_spans.py
+@@ -0,0 +1,95 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++import asyncio
++import tempfile
++import time
++from types import SimpleNamespace
++
++from vllm.entrypoints.openai.chat_completion import spans
++
++BS, PAD = 16, 0
++
++
++def test_layout_aligns_every_span():
++    full = list(range(1, 101))
++    ids, bounds = spans.layout(full, [(10, 30), (30, 45), (60, 61)], BS, PAD)
++    assert [t for t in ids if t != PAD] == full
++    assert all(s % BS == 0 and e % BS == 0 for s, e in bounds)
++    assert ids[bounds[0][0] : bounds[0][1]] == spans.pad_tokens(full[10:30], PAD, BS)
++    assert bounds[0][1] == bounds[1][0]  # adjacent spans, no chunk between them
++
++
++def test_documents_takes_listed_json_fields():
++    conv = [
++        {"role": "user", "content": "q"},
++        {"role": "tool", "content": '{"hits": [{"text": "a\\nb", "id": "x"}]}'},
++    ]
++    assert list(spans.documents(conv, set())) == [(1, conv[1]["content"])]
++    assert list(spans.documents(conv, {"text"})) == [(1, "a\\nb")]
++
++
++class _Tokenizer:
++    async def encode(self, text, **kwargs):
++        return [1000 + ord(c) for c in text]
++
++
++def _chat_spans(monkeypatch, tmp_path, mode):
++    monkeypatch.setenv("VLLM_V1_SPANS_CHAT", mode)
++    monkeypatch.setenv("VLLM_V1_SPANS_PAD_TOKEN", str(PAD))
++    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
++    cache = SimpleNamespace(block_size=BS)
++    client = SimpleNamespace(vllm_config=SimpleNamespace(cache_config=cache))
++    renderer = SimpleNamespace(get_async_tokenizer=lambda: _Tokenizer())
++    return spans.ChatSpans(client, renderer)
++
++
++def _request(user: str, doc: str):
++    conv = [{"role": "user", "content": user}, {"role": "tool", "content": doc}]
++    enc = lambda s: [1000 + ord(c) for c in s]  # noqa: E731
++    ids = [1] + enc(user) + [2] + enc(doc) + [3, 4]
++    return conv, {"type": "token", "prompt_token_ids": ids}
++
++
++def test_recurring_marks_a_document_on_its_second_history(monkeypatch, tmp_path):
++    cs = _chat_spans(monkeypatch, tmp_path, "recurring")
++    doc = "the same retrieved document, long enough to fill blocks"
++
++    conv, first = _request("agent one", doc)
++    assert asyncio.run(cs.mark(conv, first, 10_000)) is None
++
++    conv, second = _request("agent two asks", doc)
++    raw = list(second["prompt_token_ids"])
++    extra, bounds = asyncio.run(cs.mark(conv, second, 10_000))
++    ids = second["prompt_token_ids"]
++    (s, e) = bounds[0]
++    assert extra == {"span_starts": [s], "cross_span_starts": [e]}
++    assert s % BS == 0 and e % BS == 0
++    inner = [1000 + ord(c) for c in doc][2:-2]
++    assert ids[s:e] == spans.pad_tokens(inner, PAD, BS)
++    assert [t for t in ids if t != PAD] == raw
++
++    # the first session keeps its layout on its later steps
++    conv, again = _request("agent one", doc)
++    assert asyncio.run(cs.mark(conv, again, 10_000)) is None
++
++
++def test_tool_outputs_marks_on_first_sight_and_skips_long_prompts(
++    monkeypatch, tmp_path
++):
++    cs = _chat_spans(monkeypatch, tmp_path, "tool_outputs")
++    conv, inp = _request("agent one", "a document that is a span at once")
++    assert asyncio.run(cs.mark(conv, dict(inp), len(inp["prompt_token_ids"]))) is None
++    assert asyncio.run(cs.mark(conv, inp, 10_000)) is not None
++
++
++def test_sights_sync_between_processes_through_the_file(tmp_path):
++    told = []
++    a = spans.Sights(str(tmp_path / "s.log"), lambda d, h: told.append((d, h)))
++    b = spans.Sights(str(tmp_path / "s.log"))
++    assert a.recurring("h1", "doc") is False
++    for _ in range(100):
++        if b._seen:
++            break
++        time.sleep(0.05)
++    assert b.recurring("h2", "doc") is True
++    assert len(told) == 1
 diff --git a/tests/entrypoints/serve/render/test_render_parse.py b/tests/entrypoints/serve/render/test_render_parse.py
 new file mode 100644
 index 0000000000..7d7acfc9f4
@@ -3246,6 +3347,493 @@ index b4cc1cf032..e875037b81 100644
          )
  
          if not model_config.is_multimodal_model and self.default_mm_loras:
+diff --git a/vllm/entrypoints/openai/api_server.py b/vllm/entrypoints/openai/api_server.py
+index e1e2ef72bb..86b966dac4 100644
+--- a/vllm/entrypoints/openai/api_server.py
++++ b/vllm/entrypoints/openai/api_server.py
+@@ -218,6 +218,13 @@ def build_app(
+ 
+         elastic_ep_attach_router(app)
+ 
++        if envs.VLLM_V1_SPANS_ENABLED and envs.VLLM_V1_SPANS_CHAT:
++            from vllm.entrypoints.openai.chat_completion.spans import (
++                attach_router as attach_spans_router,
++            )
++
++            attach_spans_router(app)
++
+     if "generate" in supported_tasks or "render" in supported_tasks:
+         from vllm.entrypoints.serve.render.api_router import (
+             attach_router as attach_render_router,
+diff --git a/vllm/entrypoints/openai/chat_completion/serving.py b/vllm/entrypoints/openai/chat_completion/serving.py
+index 911421029c..1f5e2cd330 100644
+--- a/vllm/entrypoints/openai/chat_completion/serving.py
++++ b/vllm/entrypoints/openai/chat_completion/serving.py
+@@ -13,6 +13,7 @@ import numpy as np
+ import pybase64 as base64
+ from fastapi import Request
+ 
++from vllm import envs
+ from vllm.engine.protocol import EngineClient
+ from vllm.entrypoints.chat_utils import (
+     ChatTemplateContentFormatOption,
+@@ -33,6 +34,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
+     ChatCompletionStreamResponse,
+     ChatMessage,
+ )
++from vllm.entrypoints.openai.chat_completion.spans import ChatSpans
+ from vllm.entrypoints.openai.engine.protocol import (
+     DeltaMessage,
+     ErrorResponse,
+@@ -163,6 +165,10 @@ class OpenAIServingChat(OpenAIServing):
+ 
+         self.exclude_tools_when_tool_choice_none = exclude_tools_when_tool_choice_none
+ 
++        self.spans: ChatSpans | None = None
++        if envs.VLLM_V1_SPANS_ENABLED and envs.VLLM_V1_SPANS_CHAT:
++            self.spans = ChatSpans(engine_client, self.renderer)
++
+         self.enable_prompt_tokens_details = enable_prompt_tokens_details
+         self.enable_force_include_usage = enable_force_include_usage
+         self.default_sampling_params = self.model_config.get_diff_sampling_param()
+@@ -290,6 +296,12 @@ class OpenAIServingChat(OpenAIServing):
+         generators: list[AsyncGenerator[RequestOutput, None]] = []
+         mm_token_counts: dict[str, int] | None = None
+         for i, engine_input in enumerate(engine_inputs):
++            marked = None
++            if self.spans is not None and not request.use_beam_search:
++                # SPANS: tool documents become block-aligned spans
++                marked = await self.spans.mark(
++                    conversation, engine_input, max_model_len
++                )
+             prompt_token_ids = self._extract_prompt_components(engine_input).token_ids
+             mm_token_counts = _get_mm_token_counts(engine_input)
+ 
+@@ -320,6 +332,11 @@ class OpenAIServingChat(OpenAIServing):
+                     max_tokens,
+                     self.default_sampling_params,
+                 )
++                if marked is not None:
++                    sampling_params.extra_args = {
++                        **(sampling_params.extra_args or {}),
++                        **marked[0],
++                    }
+ 
+             self._log_inputs(
+                 sub_request_id,
+@@ -370,6 +387,8 @@ class OpenAIServingChat(OpenAIServing):
+                     if parser is not None and parser.reasoning_parser is not None
+                     else None,
+                 )
++                if marked is not None and self.spans is not None:
++                    self.spans.share(prompt_token_ids, marked[1])
+ 
+             generators.append(generator)
+ 
+diff --git a/vllm/entrypoints/openai/chat_completion/spans.py b/vllm/entrypoints/openai/chat_completion/spans.py
+new file mode 100644
+index 0000000000..183cafe594
+--- /dev/null
++++ b/vllm/entrypoints/openai/chat_completion/spans.py
+@@ -0,0 +1,398 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""SPANS: the API server marks tool documents of a chat request as spans.
++
++The rendered prompt is re-laid so every span starts and ends on a KV block
++boundary, the span positions go to the engine in the sampling params, and each
++new span's warmed KV blocks are copied to the other engines of the deployment:
++the other data-parallel ranks of this server and the servers listed in
++VLLM_V1_SPANS_PEERS. No separate proxy is needed.
++"""
++
++import asyncio
++import hashlib
++import json
++import os
++import queue
++import tempfile
++import threading
++import time
++import urllib.request
++from collections import OrderedDict
++from http import HTTPStatus
++
++from fastapi import APIRouter, FastAPI, HTTPException, Request
++from pydantic import BaseModel, Field
++
++from vllm import envs
++from vllm.logger import init_logger
++
++logger = init_logger(__name__)
++
++MODES = ("tool_outputs", "recurring")
++
++
++def pad_tokens(tokens: list[int], pad: int, bs: int) -> list[int]:
++    """Pad to a block multiple; the pad goes before the last token."""
++    if not tokens or len(tokens) % bs == 0:
++        return tokens
++    return tokens[:-1] + [pad] * (bs - len(tokens) % bs) + tokens[-1:]
++
++
++def find(hay: list[int], needle: list[int], lo: int, hi: int) -> int:
++    first, n, i = needle[0], len(needle), lo
++    while True:
++        try:
++            i = hay.index(first, i, hi - n + 1)
++        except ValueError:
++            return -1
++        if hay[i : i + n] == needle:
++            return i
++        i += 1
++
++
++def json_values(obj, fields):
++    if isinstance(obj, dict):
++        for k, v in obj.items():
++            if k in fields and isinstance(v, str):
++                yield v
++            else:
++                yield from json_values(v, fields)
++    elif isinstance(obj, list):
++        for v in obj:
++            yield from json_values(v, fields)
++
++
++def _text(content) -> str:
++    if isinstance(content, list):
++        return "".join(p.get("text") or "" for p in content if isinstance(p, dict))
++    return content or ""
++
++
++def history_digests(conversation) -> dict[int, str]:
++    """Digest of the messages before each tool message."""
++    h, out = hashlib.sha1(), {}
++    for m, x in enumerate(conversation):
++        if x.get("role") == "tool":
++            out[m] = h.hexdigest()
++        # generated ids are left out: the same history must give the same digest
++        calls = [c.get("function") for c in x.get("tool_calls") or ()]
++        h.update(
++            json.dumps(
++                [x.get("role"), _text(x.get("content")), calls], default=str
++            ).encode()
++        )
++    return out
++
++
++def documents(conversation, fields: set[str]):
++    """(message index, text) of every tool document: the whole tool output, or
++    with fields each listed JSON string value as it is written inside the JSON."""
++    for m, x in enumerate(conversation):
++        if x.get("role") != "tool":
++            continue
++        text = _text(x.get("content"))
++        if not fields:
++            yield m, text
++            continue
++        try:
++            obj = json.loads(text)
++        except ValueError:
++            continue
++        for v in json_values(obj, fields):
++            yield m, json.dumps(v)[1:-1]
++
++
++def layout(full: list[int], ranges: list[tuple[int, int]], bs: int, pad: int):
++    """Pad every chunk before the tail to a block multiple. Returns the token
++    ids and the (start, end) of each span in them."""
++    out: list[int] = []
++    spans, cur = [], 0
++    for s, e in ranges:
++        out += pad_tokens(full[cur:s], pad, bs)
++        start = len(out)
++        out += pad_tokens(full[s:e], pad, bs)
++        spans.append((start, len(out)))
++        cur = e
++    return out + full[cur:], spans
++
++
++class Sights:
++    """Which histories each document arrived after. A document is a span once it
++    arrives after a second history: another agent, or another position.
++
++    A request only reads the local dicts. A background thread syncs them with
++    the other API server processes of this server through one append-only file
++    and reports first sights to the peers.
++    Ceiling: the dicts and the file grow for the process lifetime; an LRU is the
++    upgrade path.
++    """
++
++    def __init__(self, path: str, tell=None):
++        self._decided: dict[tuple[str, str], bool] = {}
++        self._seen: dict[str, set[str]] = {}
++        self._tell, self._path = tell, path
++        self._q: queue.Queue = queue.Queue()
++        open(path, "a").close()
++        threading.Thread(target=self._sync_forever, daemon=True).start()
++
++    def _sync_forever(self):
++        with open(self._path, "a") as out, open(self._path) as inp:
++            while True:
++                try:
++                    try:
++                        e = self._q.get(timeout=0.1)
++                        tell = e.pop("tell", False)
++                        out.write(json.dumps(e) + "\n")
++                        out.flush()
++                        if tell and self._tell:
++                            self._tell(e["doc"], e["history"])
++                    except queue.Empty:
++                        pass
++                    while True:
++                        pos, line = inp.tell(), inp.readline()
++                        if not line.endswith("\n"):
++                            inp.seek(pos)  # nothing new, or a line being written
++                            break
++                        e = json.loads(line)
++                        self._seen.setdefault(e["doc"], set()).add(e["history"])
++                        if "span" in e:
++                            key = (e["history"], e["doc"])
++                            self._decided.setdefault(key, e["span"])
++                except Exception as e:
++                    logger.warning("SPANS: sight sync failed, retrying: %s", e)
++                    time.sleep(1)
++
++    def recurring(self, history: str, text: str) -> bool:
++        key = (history, hashlib.sha1(text.encode()).hexdigest())
++        if key in self._decided:
++            return self._decided[key]
++        # decided once per (history, document): a session keeps its token layout
++        seen = self._seen.setdefault(key[1], set())
++        span = self._decided[key] = any(h != history for h in seen)
++        first = history not in seen
++        seen.add(history)
++        self._q.put({"doc": key[1], "history": history, "span": span, "tell": first})
++        return span
++
++    def peer_seen(self, doc: str, history: str) -> None:
++        self._seen.setdefault(doc, set()).add(history)
++        self._q.put({"doc": doc, "history": history})
++
++
++class ChatSpans:
++    def __init__(self, engine_client, renderer):
++        mode = envs.VLLM_V1_SPANS_CHAT
++        if mode not in MODES:
++            raise ValueError(f"VLLM_V1_SPANS_CHAT must be one of {MODES}, got {mode!r}")
++        self.pad = envs.VLLM_V1_SPANS_PAD_TOKEN
++        if self.pad < 0:
++            raise ValueError("VLLM_V1_SPANS_CHAT needs VLLM_V1_SPANS_PAD_TOKEN")
++        self.engine_client, self.renderer = engine_client, renderer
++        self.bs = engine_client.vllm_config.cache_config.block_size
++        self.fields = {f for f in envs.VLLM_V1_SPANS_CHAT_FIELDS.split(",") if f}
++        self.min_tokens = envs.VLLM_V1_SPANS_CHAT_MIN_TOKENS
++        self.peers = [
++            u.rstrip("/") for u in envs.VLLM_V1_SPANS_PEERS.split(",") if u.strip()
++        ]
++        self.sights = None
++        if mode == "recurring":
++            # the API server processes of one server share a parent
++            path = f"vllm_span_sights_{os.getppid()}.log"
++            self.sights = Sights(
++                os.path.join(tempfile.gettempdir(), path),
++                lambda doc, history: self._tell(
++                    "/v1/spans/seen", {"doc": doc, "history": history}, 5
++                ),
++            )
++        self._share_kv = envs.VLLM_V1_SPANS_SHARE_KV
++        self._shared: set[str] = set()
++        self._tasks: set[asyncio.Task] = set()
++        self._tok: OrderedDict[str, list[int]] = OrderedDict()
++
++    async def _inner(self, text: str) -> list[int]:
++        """The document's tokens without two edge tokens on each side, which
++        BPE may merge with its surroundings: the same span tokens anywhere."""
++        key = hashlib.sha1(text.encode()).hexdigest()
++        ids = self._tok.get(key)
++        if ids is None:
++            tok = self.renderer.get_async_tokenizer()
++            ids = list(await tok.encode(text, add_special_tokens=False))[2:-2]
++            self._tok[key] = ids
++            if len(self._tok) > 4096:
++                self._tok.popitem(last=False)
++        return ids
++
++    async def mark(self, conversation, engine_input, max_model_len: int):
++        """Re-lay the prompt of engine_input around its spans. Returns the
++        sampling extra args and the span bounds, or None when nothing is a span."""
++        if engine_input.get("type") != "token":
++            return None
++        full = list(engine_input["prompt_token_ids"])
++        digests = history_digests(conversation) if self.sights else {}
++        ranges, cur, seen = [], 0, set()
++        for m, doc in documents(conversation, self.fields):
++            inner = await self._inner(doc)
++            if len(inner) <= self.min_tokens:
++                continue
++            i = find(full, inner, cur, len(full))
++            if i < 0:
++                continue
++            cur = i + len(inner)
++            if self.sights and not self.sights.recurring(digests[m], doc):
++                continue  # first sight of this document: it stays in context
++            if doc in seen or cur == len(full):
++                continue  # an earlier copy in this prompt is exact in-context KV
++            seen.add(doc)
++            ranges.append((i, cur))
++        if not ranges:
++            return None
++        ids, spans = layout(full, ranges, self.bs, self.pad)
++        if len(ids) >= max_model_len:
++            return None
++        engine_input["prompt_token_ids"] = ids
++        starts = [s for s, _ in spans]
++        extra = {
++            "span_starts": starts,
++            "cross_span_starts": [e for _, e in spans if e not in starts],
++        }
++        if envs.VLLM_V1_SPANS_QCFUSE_QUERY_TOKEN_IDS:
++            # the engine holds the scoring sentence; it reads at each span end
++            extra["qcfuse_query_starts"] = [e for _, e in spans]
++            extra["spanfuse_query_stripped"] = True
++        return extra, spans
++
++    # ------------------------------------------------------------ KV sharing
++
++    def _engines(self) -> list:
++        core = getattr(self.engine_client, "engine_core", None)
++        return list(getattr(core, "core_engines", None) or [None])
++
++    async def _rpc(self, engine, method: str, *args) -> dict:
++        method = "span_share_" + method
++        if engine is None:
++            out = await self.engine_client.collective_rpc(method, args=args)
++        else:
++            # one engine, where collective_rpc of a data-parallel client asks all
++            out = await self.engine_client.engine_core._call_utility_async(
++                "collective_rpc", method, None, args, {}, engine=engine
++            )
++        return out[0]
++
++    def _tell(self, path: str, body: dict, timeout: float) -> None:
++        headers = {"Content-Type": "application/json"}
++        if envs.VLLM_API_KEY:
++            headers["Authorization"] = f"Bearer {envs.VLLM_API_KEY}"
++        for u in self.peers:
++            try:
++                req = urllib.request.Request(
++                    u + path, json.dumps(body).encode(), headers
++                )
++                urllib.request.urlopen(req, timeout=timeout).close()
++            except Exception as e:
++                logger.warning("SPANS: peer %s%s failed: %s", u, path, e)
++
++    def share(self, ids: list[int], spans: list[tuple[int, int]]) -> None:
++        """Copy every span not shared yet to the other engines, off the request."""
++        engines = self._engines()
++        if not self._share_kv or (len(engines) < 2 and not self.peers):
++            return
++        for s, e in spans:
++            tokens = ids[s:e]
++            key = hashlib.sha1(str(tokens).encode()).hexdigest()
++            if key not in self._shared:
++                self._shared.add(key)
++                task = asyncio.create_task(self._share(key, tokens, engines))
++                self._tasks.add(task)
++                task.add_done_callback(self._tasks.discard)
++
++    async def _share(self, key: str, tokens: list[int], engines: list) -> None:
++        try:
++            # the engine that serves the request warms the span alone first
++            for _ in range(600):
++                for origin in engines:
++                    out = await self._rpc(origin, "export", key, tokens)
++                    if out["state"] != "cold":
++                        break
++                if out["state"] != "cold":
++                    break
++                await asyncio.sleep(1)
++            if out["state"] != "ready":
++                logger.warning("SPANS: span %s not shared: %s", key, out["state"])
++                self._shared.discard(key)
++                # more than one KV cache group: the block copy cannot run here
++                self._share_kv = out["state"] != "unsupported"
++                return
++            body = {"key": key, "tokens": tokens, "hosts": out["hosts"]}
++            await asyncio.gather(
++                *(self._import(e, body) for e in engines if e is not origin),
++                asyncio.to_thread(self._tell, "/v1/spans/copy", body, 300),
++            )
++        except Exception as e:
++            logger.warning("SPANS: span %s share failed: %r", key, e)
++            self._shared.discard(key)
++
++    async def _import(self, engine, body: dict) -> dict:
++        t0 = time.time()
++        out = await self._rpc(
++            engine, "import_begin", body["key"], body["tokens"], body["hosts"]
++        )
++        while out["state"] in ("started", "pending"):
++            await asyncio.sleep(0.05)
++            out = await self._rpc(engine, "import_commit", body["key"])
++        logger.info(
++            "SPANS: span %s copy %s: %d tokens, %.3f s",
++            body["key"],
++            out["state"],
++            len(body["tokens"]),
++            time.time() - t0,
++        )
++        return out
++
++    async def peer_copy(self, body: dict) -> list[dict]:
++        """A peer warmed this span: pull its blocks into every local engine."""
++        if body["key"] in self._shared:
++            return [{"state": "have"}]
++        self._shared.add(body["key"])
++        return await asyncio.gather(*(self._import(e, body) for e in self._engines()))
++
++
++# ------------------------------------------------------------------ peer routes
++
++
++class SeenBody(BaseModel):
++    doc: str = Field(pattern=r"^[0-9a-f]{40}$")
++    history: str = Field(pattern=r"^[0-9a-f]{40}$")
++
++
++class CopyBody(BaseModel):
++    key: str = Field(pattern=r"^[0-9a-f]{40}$")
++    tokens: list[int]
++    hosts: list[str] = Field(min_length=1)
++
++
++router = APIRouter()
++
++
++def _spans(request: Request) -> ChatSpans:
++    chat = getattr(request.app.state, "openai_serving_chat", None)
++    if chat is None or chat.spans is None:
++        raise HTTPException(HTTPStatus.NOT_FOUND.value, "chat spans are off")
++    return chat.spans
++
++
++@router.post("/v1/spans/seen")
++async def spans_seen(body: SeenBody, raw_request: Request):
++    spans = _spans(raw_request)
++    if spans.sights is not None:
++        spans.sights.peer_seen(body.doc, body.history)
++    return {}
++
++
++@router.post("/v1/spans/copy")
++async def spans_copy(body: CopyBody, raw_request: Request):
++    return await _spans(raw_request).peer_copy(body.model_dump())
++
++
++def attach_router(app: FastAPI):
++    app.include_router(router)
 diff --git a/vllm/entrypoints/openai/completion/protocol.py b/vllm/entrypoints/openai/completion/protocol.py
 index 1d61ca3c59..6af37e33a3 100644
 --- a/vllm/entrypoints/openai/completion/protocol.py
@@ -3456,10 +4044,10 @@ index 1f7296cdaa..b2fc052d70 100644
          self,
          request: ChatCompletionRequest,
 diff --git a/vllm/envs.py b/vllm/envs.py
-index 10f8fef4a7..4777f79cc9 100755
+index 10f8fef4a7..85b038dce0 100755
 --- a/vllm/envs.py
 +++ b/vllm/envs.py
-@@ -258,6 +258,35 @@ if TYPE_CHECKING:
+@@ -258,6 +258,40 @@ if TYPE_CHECKING:
      VLLM_USE_V2_MODEL_RUNNER: bool | None = None
      VLLM_LOG_MODEL_INSPECTION: bool = False
      VLLM_DEBUG_MFU_METRICS: bool = False
@@ -3491,11 +4079,16 @@ index 10f8fef4a7..4777f79cc9 100755
 +        "Based on this tool output, continue with the task."
 +    )
 +    VLLM_V1_SPANS_QCFUSE_QUERY_TOKEN_IDS: str = ""
++    VLLM_V1_SPANS_CHAT: str = ""
++    VLLM_V1_SPANS_CHAT_FIELDS: str = ""
++    VLLM_V1_SPANS_CHAT_MIN_TOKENS: int = 0
++    VLLM_V1_SPANS_PEERS: str = ""
++    VLLM_V1_SPANS_SHARE_KV: bool = True
 +
      VLLM_WEIGHT_OFFLOADING_DISABLE_PIN_MEMORY: bool = False
      VLLM_WEIGHT_OFFLOADING_DISABLE_UVA: bool = False
      VLLM_WSL2_ENABLE_PIN_MEMORY: bool = False
-@@ -1689,6 +1718,100 @@ environment_variables: dict[str, Callable[[], Any]] = {
+@@ -1689,6 +1723,119 @@ environment_variables: dict[str, Callable[[], Any]] = {
      "VLLM_GPT_OSS_HARMONY_SYSTEM_INSTRUCTIONS": lambda: bool(
          int(os.getenv("VLLM_GPT_OSS_HARMONY_SYSTEM_INSTRUCTIONS", "0"))
      ),
@@ -3589,6 +4182,25 @@ index 10f8fef4a7..4777f79cc9 100755
 +    # SPANFUSE: ids of the sentence the mw splices after every span (qcfuse_query_starts)
 +    "VLLM_V1_SPANS_QCFUSE_QUERY_TOKEN_IDS": lambda: os.environ.get(
 +        "VLLM_V1_SPANS_QCFUSE_QUERY_TOKEN_IDS", ""
++    ),
++    # SPANS: the API server marks spans in chat requests itself: "" (off),
++    # "tool_outputs" (every tool document) or "recurring" (a tool document
++    # that already arrived after a different history)
++    "VLLM_V1_SPANS_CHAT": lambda: os.environ.get("VLLM_V1_SPANS_CHAT", ""),
++    # SPANS: JSON string fields of a tool output that hold one document each,
++    # comma separated; "" takes the whole tool output as one document
++    "VLLM_V1_SPANS_CHAT_FIELDS": lambda: os.environ.get(
++        "VLLM_V1_SPANS_CHAT_FIELDS", ""
++    ),
++    # SPANS: a document becomes a span only above this many tokens
++    "VLLM_V1_SPANS_CHAT_MIN_TOKENS": lambda: int(
++        os.environ.get("VLLM_V1_SPANS_CHAT_MIN_TOKENS", "0")
++    ),
++    # SPANS: base URLs of the API servers of the other ranks, comma separated
++    "VLLM_V1_SPANS_PEERS": lambda: os.environ.get("VLLM_V1_SPANS_PEERS", ""),
++    # SPANS: copy the KV blocks of every new span to the other ranks
++    "VLLM_V1_SPANS_SHARE_KV": lambda: (
++        os.environ.get("VLLM_V1_SPANS_SHARE_KV", "True") == "True"
 +    ),
 +    "VLLM_V1_SPANS_NEIGHBOR_AWARE_ENABLE": lambda: (
 +        os.environ.get("VLLM_V1_SPANS_NEIGHBOR_AWARE_ENABLE", "False") == "True"
@@ -6985,6 +7597,236 @@ index 4d94d14905..0461857a62 100644
              self.finish_requests(failed_kv_load_req_ids, RequestStatus.FINISHED_ERROR)
              for request in requests:
                  outputs[request.client_index].append(
+diff --git a/vllm/v1/core/sched/span_share.py b/vllm/v1/core/sched/span_share.py
+new file mode 100644
+index 0000000000..59c13980db
+--- /dev/null
++++ b/vllm/v1/core/sched/span_share.py
+@@ -0,0 +1,224 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""SPANS: copy the warmed KV blocks of a span from one engine to another.
++
++The origin engine snapshots the span-local blocks on every TP worker and serves
++them over HTTP; each TP worker of the importing engine pulls its own shard into
++blocks the scheduler reserved, and the scheduler then caches them under the
++span's plain block hashes and pins them. No token is recomputed.
++
++Ceiling: one KV cache group (no hybrid KV), an unauthenticated in-cluster port
++per TP worker, at most KEEP exported spans held in host memory per worker.
++"""
++
++import io
++import socket
++import threading
++import time
++import urllib.request
++from collections import OrderedDict
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++
++import torch
++
++from vllm.logger import init_logger
++from vllm.utils.hashing import get_hash_fn_by_name
++from vllm.v1.core.kv_cache_utils import hash_block_tokens
++
++logger = init_logger(__name__)
++
++KEEP = 64
++
++# ---------------------------------------------------------------- TP worker side
++
++_exports: "OrderedDict[str, list[torch.Tensor]]" = OrderedDict()
++_imports: dict[str, str] = {}  # key -> "pending" | "done" | "failed: ..."
++_server: ThreadingHTTPServer | None = None
++
++
++def _rank(worker) -> int:
++    return getattr(worker, "worker", worker).rank
++
++
++def _layers(worker):
++    """(tensor, block axis) of every distinct KV tensor of this worker."""
++    runner = getattr(worker, "worker", worker).model_runner
++    n = runner.cache_config.num_gpu_blocks
++    seen, out = set(), []
++    for t in runner.kv_caches:
++        if not isinstance(t, torch.Tensor) or t.data_ptr() in seen:
++            continue
++        seen.add(t.data_ptr())
++        out.append((t, 0 if t.shape[0] == n else 1))
++    return out
++
++
++class _Handler(BaseHTTPRequestHandler):
++    def do_GET(self):
++        key, _, idx = self.path.lstrip("/").partition("?")
++        parts = _exports.get(key)
++        if parts is None:
++            self.send_error(404)
++            return
++        rows = torch.tensor([int(i) for i in idx.split(",")])
++        buf = io.BytesIO()
++        torch.save([p.index_select(0, rows) for p in parts], buf)
++        self.send_response(200)
++        self.send_header("Content-Length", str(buf.tell()))
++        self.end_headers()
++        self.wfile.write(buf.getbuffer())
++
++    def log_message(self, *a):
++        pass
++
++
++def worker_export(worker, key: str, block_ids: list[int]) -> str:
++    """Snapshot the span's blocks to host memory and serve them; returns host:port."""
++    global _server
++    if _server is None:
++        # an ephemeral port: several engines may share one host
++        _server = ThreadingHTTPServer(("0.0.0.0", 0), _Handler)
++        threading.Thread(target=_server.serve_forever, daemon=True).start()
++    if key not in _exports:
++        _exports[key] = [
++            t.index_select(ax, torch.tensor(block_ids, device=t.device))
++            .movedim(ax, 0)
++            .cpu()
++            for t, ax in _layers(worker)
++        ]
++        while len(_exports) > KEEP:
++            _exports.popitem(last=False)
++    return f"{socket.gethostbyname(socket.gethostname())}:{_server.server_port}"
++
++
++def _fetch(worker, key, hosts, rows, block_ids):
++    try:
++        t0 = time.time()
++        url = f"http://{hosts[_rank(worker)]}/{key}?{','.join(map(str, rows))}"
++        with urllib.request.urlopen(url, timeout=120) as r:
++            raw = r.read()
++        parts = torch.load(io.BytesIO(raw), weights_only=True)
++        layers = _layers(worker)
++        assert len(parts) == len(layers), (len(parts), len(layers))
++        for (t, ax), p in zip(layers, parts):
++            # the blocks are reserved and in no request's block table yet
++            t.index_copy_(
++                ax,
++                torch.tensor(block_ids, device=t.device),
++                p.to(t.device, t.dtype).movedim(0, ax),
++            )
++        if torch.cuda.is_available():
++            torch.cuda.synchronize()
++        _imports[key] = "done"
++        logger.info(
++            "SPANS: span %s shard pulled, %d blocks, %d bytes, %.3f s",
++            key,
++            len(rows),
++            len(raw),
++            time.time() - t0,
++        )
++    except Exception as e:
++        _imports[key] = f"failed: {e!r}"
++
++
++def worker_import(
++    worker, key: str, hosts: list[str], rows: list[int], block_ids: list[int]
++) -> None:
++    """Pull this worker's shard in a thread, so decoding goes on meanwhile."""
++    _imports[key] = "pending"
++    threading.Thread(
++        target=_fetch, args=(worker, key, hosts, rows, block_ids), daemon=True
++    ).start()
++
++
++def worker_import_state(worker, key: str) -> str:
++    return _imports.get(key, "failed: unknown key")
++
++
++# ---------------------------------------------------------------- scheduler side
++
++_pending: dict[str, tuple[list, list]] = {}  # key -> (reserved blocks, their hashes)
++
++
++def span_hashes(core, tokens: list[int]) -> list:
++    """Plain block hashes of a span, chained from the span start as the request
++    block hasher chains them."""
++    bs = core.scheduler.block_size
++    fn = get_hash_fn_by_name(core.vllm_config.cache_config.prefix_caching_hash_algo)
++    out, prev = [], None
++    for i in range(0, len(tokens) // bs * bs, bs):
++        prev = hash_block_tokens(
++            fn, prev, tokens[i : i + bs], None, is_span_start=i == 0
++        )
++        out.append(prev)
++    return out
++
++
++def _pool(core):
++    manager = core.scheduler.kv_cache_manager
++    if len(manager.coordinator.single_type_managers) != 1:
++        return None
++    return manager.block_pool
++
++
++def export(core, key: str, tokens: list[int]) -> dict:
++    """Origin: snapshot the span's warmed blocks on every TP worker."""
++    pool = _pool(core)
++    if pool is None:
++        return {"state": "unsupported"}
++    blocks = [pool.get_cached_block(h, [0]) for h in span_hashes(core, tokens)]
++    if not blocks or None in blocks:
++        return {"state": "cold"}
++    hosts = core.model_executor.collective_rpc(
++        worker_export, args=(key, [b[0].block_id for b in blocks])
++    )
++    return {"state": "ready", "hosts": hosts, "blocks": len(blocks)}
++
++
++def import_begin(core, key: str, tokens: list[int], hosts: list[str]) -> dict:
++    """Importer: reserve blocks for the span's missing blocks and start the pull."""
++    if key in _pending:
++        return {"state": "started"}
++    pool = _pool(core)
++    if pool is None:
++        return {"state": "unsupported"}
++    hashes = span_hashes(core, tokens)
++    rows = [i for i, h in enumerate(hashes) if pool.get_cached_block(h, [0]) is None]
++    if not rows:
++        return {"state": "have"}
++    # never unpin a span to make room for another one
++    if pool.get_num_free_blocks() < len(rows):
++        return {"state": "full"}
++    blocks = pool.get_new_blocks(len(rows))
++    _pending[key] = (blocks, [hashes[i] for i in rows])
++    core.model_executor.collective_rpc(
++        worker_import, args=(key, hosts, rows, [b.block_id for b in blocks])
++    )
++    return {"state": "started", "blocks": len(rows)}
++
++
++def import_commit(core, key: str) -> dict:
++    """Importer: once every TP worker holds its shard, cache and pin the blocks."""
++    if key not in _pending:
++        return {"state": "failed: unknown key"}
++    states = core.model_executor.collective_rpc(worker_import_state, args=(key,))
++    if "pending" in states:
++        return {"state": "pending"}
++    blocks, hashes = _pending.pop(key)
++    pool = _pool(core)
++    bad = [s for s in states if s != "done"]
++    pinned = 0
++    if not bad:
++        pool.cache_blocks_under_hashes(blocks, hashes, 0)
++        pinned = pool.pin_blocks(blocks)
++    pool.free_blocks(blocks)  # the pin holds its own reference
++    if bad:
++        logger.warning("SPANS: span %s import failed: %s", key, bad[0])
++        return {"state": bad[0]}
++    logger.info(
++        "SPANS: span %s imported, %d blocks copied, %d pinned",
++        key,
++        len(blocks),
++        pinned,
++    )
++    return {"state": "done", "blocks": len(blocks), "pinned": pinned}
 diff --git a/vllm/v1/core/single_type_kv_cache_manager.py b/vllm/v1/core/single_type_kv_cache_manager.py
 index ad47e321e1..081ee2d804 100644
 --- a/vllm/v1/core/single_type_kv_cache_manager.py
@@ -7067,6 +7909,22 @@ index ad47e321e1..081ee2d804 100644
  
      def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
          """
+diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
+index bf89f3e9d5..e2bb946697 100644
+--- a/vllm/v1/engine/core.py
++++ b/vllm/v1/engine/core.py
+@@ -821,6 +821,11 @@ class EngineCore:
+         args: tuple = (),
+         kwargs: dict[str, Any] | None = None,
+     ) -> list[_R]:
++        if isinstance(method, str) and method.startswith("span_share_"):
++            # SPANS: cross-engine span block copy runs here, between scheduler steps
++            from vllm.v1.core.sched import span_share
++
++            return [getattr(span_share, method[len("span_share_") :])(self, *args)]
+         return self.model_executor.collective_rpc(method, timeout, args, kwargs)
+ 
+     def preprocess_add_request(self, request: EngineCoreRequest) -> tuple[Request, int]:
 diff --git a/vllm/v1/outputs.py b/vllm/v1/outputs.py
 index 9f13ad939f..9c6ed1393b 100644
 --- a/vllm/v1/outputs.py
