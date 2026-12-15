@@ -10,9 +10,9 @@ prefilled again. With unprefix, a file slice that shows up again in a different
 order or after a different prefix is not prefilled again; only a small set of
 blocks per span is recomputed to repair cross-span attention.
 
-Nothing is cached ahead of time. A tool output becomes a span only when it is a
-slice of a file tracked in the repo, and its KV is stored the first time an
-agent reads it.
+Nothing is cached ahead of time, and there is no proxy: the vLLM API server marks
+the spans itself. A tool output becomes a span the second time a session reads
+it, so content that only one agent ever sees costs nothing extra.
 
 <p align="center">
   <img src="assets/span-reuse.svg" alt="Conventional prefix caching reuses only the shared prefix; unprefix also reuses spans that appear later in the prompt" width="85%">
@@ -23,9 +23,9 @@ agent reads it.
 A swarm of agents working on the same repository keeps reading the same files,
 but each agent has its own system prompt and task. Prefix caching reuses each
 agent's system prompt from its own earlier turns and nothing across agents.
-unprefix keeps one span cache for the whole swarm: the first agent to read a
-file computes it, and every other agent reuses it, in whatever order it reads
-it.
+unprefix keeps one span cache for the whole swarm: once a second agent reads a
+file, its KV is stored as a span, and every later agent reuses it, in whatever
+order it reads it.
 
 <p align="center">
   <img src="assets/multi-agent.svg" alt="Six agents share one span KV cache of repository files. The first agent to read a file computes it, and the others reuse it" width="100%">
@@ -33,7 +33,7 @@ it.
 
 ## How it works
 
-The engine changes live in `patches/vllm-pic.patch`. They touch the scheduler, the
+The changes live in `patches/vllm-pic.patch`. They touch the API server, the scheduler, the
 KV-cache manager, the Triton attention backend, RoPE handling and the model runner,
 so they cannot be shipped as a vLLM plugin.
 
@@ -42,7 +42,7 @@ so they cannot be shipped as a vLLM plugin.
 | | |
 |---|---|
 | Upstream vLLM | [`a7fdfeef72323eb3db6f0620e4ea200290d0ca5a`](https://github.com/vllm-project/vllm/commit/a7fdfeef72323eb3db6f0620e4ea200290d0ca5a) (between v0.23.0 and v0.24.0rc1) |
-| Patch source | development fork, branch `feature/spans-hybrid-kv` at `f8ad566550` |
+| Patch source | development fork, branch `feature/spans-api-server` at `6823938832` |
 
 The patch only applies to that commit. Other vLLM versions are untested.
 
@@ -58,16 +58,18 @@ cd unprefix
 ```
 
 This clones vLLM into `build/vllm`, applies the patch, installs it in editable
-mode with the prebuilt upstream kernels, and installs the `unprefix` command.
+mode with the prebuilt upstream kernels.
 
 ## Run
 
-Start the patched vLLM:
+Start the patched vLLM and point the agent's OpenAI base URL at it:
 
 ```bash
 VLLM_V1_SPANS_ENABLED=True \
 VLLM_V1_SPANS_SPANFUSE_ENABLE=True \
 VLLM_V1_SPANS_QCFUSE_CRITICAL_LAYERS=<layers> \
+VLLM_V1_SPANS_CHAT=recurring \
+VLLM_V1_SPANS_PAD_TOKEN=<pad token id> \
 VLLM_USE_V2_MODEL_RUNNER=0 \
 vllm serve <model> --attention-backend TRITON_ATTN --block-size 16 \
   --enable-prefix-caching --no-async-scheduling \
@@ -78,32 +80,47 @@ vllm serve <model> --attention-backend TRITON_ATTN --block-size 16 \
 probe runs on, for example a middle layer (`18` for a 36-layer model). vLLM does
 not start without it.
 
-Then put the proxy in front of it and point the agent's OpenAI base URL at
-`http://127.0.0.1:8100/v1`:
+`<pad token id>` is the token that fills the gap up to the next block boundary.
+The id of a newline works, and vLLM does not start in this mode without it:
 
 ```bash
-unprefix serve --repo /path/to/project --vllm-url http://localhost:8000
+python -c "from transformers import AutoTokenizer as T; print(T.from_pretrained('<model>')('\n', add_special_tokens=False).input_ids[-1])"
 ```
 
-For each `/v1/chat/completions` request, the proxy renders the chat template,
-marks every tool output that is a slice of a tracked file as a span (line-number
-prefixes such as `cat -n` output are ignored when matching), pads spans to block
-boundaries, and sends the token ids to `/v1/completions` with `span_starts` and
-`cross_span_starts`. It turns the raw text back into a chat response through the
-patch's `/v1/chat/completions/parse`, so the tool-call and reasoning parsers are
-the ones configured on `vllm serve`. Other paths pass through unchanged.
+For each `/v1/chat/completions` request the API server renders the chat template
+as usual, pads every span to block boundaries and tells the engine where the spans
+start. Streaming, tool calls and reasoning work as in plain vLLM.
 
-Limits: a tool output with extra text around the file slice is not a span,
-streaming returns the whole answer in one chunk, and only the first choice is
-returned.
+`VLLM_V1_SPANS_CHAT` picks which tool outputs are spans:
+
+| Value | Rule |
+|---|---|
+| `recurring` | a tool output is a span from the second session that reads it; the session that read it first keeps its layout and its prefix cache |
+| `tool_outputs` | every tool output is a span from its first read |
+
+`VLLM_V1_SPANS_CHAT_FIELDS=text,body` treats the listed JSON string fields of a
+tool output as separate documents instead of the whole output, for tools that
+return a list of retrieved documents. `VLLM_V1_SPANS_CHAT_MIN_TOKENS` skips short
+documents.
+
+## More than one engine
+
+With data parallel engines in one server, or several servers behind a load
+balancer, a span that is warm on one engine is copied to the others, so an agent
+reuses it on whichever engine it reaches. For separate servers, list the others
+in `VLLM_V1_SPANS_PEERS=http://host-b:8000,http://host-c:8000` on each one; they
+also share the list of documents that were already read once. Set `VLLM_API_KEY`
+on servers that others can reach, because a peer request makes the engine fetch
+KV from the host it names. `VLLM_V1_SPANS_SHARE_KV=0` turns the copy off. The copy
+does not run for models that need the hybrid KV cache manager.
 
 The PIC path lives in the V1 GPU model runner and the Triton attention backend,
 so both are required. Other repair policies are selected with
 `--gap-policy-name` (`span_aware`, `qcfuse`, `neighbor_aware`, `spanfuse`).
 
 Under KV memory pressure vLLM evicts the least recently used blocks, and a span
-that was evicted is prefilled again by its next reader. Every unprefix span is a
-slice of a tracked repo file, so set `VLLM_V1_SPANS_PIN_FRACTION=0.5` to keep
+that was evicted is prefilled again by its next reader. Set
+`VLLM_V1_SPANS_PIN_FRACTION=0.5` to keep
 shared span blocks out of the eviction queue until they fill that share of the
 KV pool (default `0`, off). Pins are not released; past the cap span blocks are
 evictable again.
@@ -117,8 +134,7 @@ is recomputed.
 
 All knobs are `VLLM_V1_SPANS_*` environment variables, documented in
 `build/vllm/vllm/envs.py`. The PIC tests run with
-`build/vllm/scripts/run_spans_tests.sh`, and the proxy tests with
-`python -m pytest tests` (install `pytest` first).
+`build/vllm/scripts/run_spans_tests.sh`.
 
 ## Regenerating the patch
 
